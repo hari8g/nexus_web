@@ -1,0 +1,23 @@
+{
+  "name": "nexusdesk-monorepo",
+  "private": true,
+  "scripts": {
+    "preinstall": "node scripts/setup-native-env.mjs",
+    "postinstall": "node scripts/build-better-sqlite3.mjs && node scripts/rebuild-electron-native.mjs",
+    "dev": "pnpm --filter nexusdesk dev:full",
+    "build": "turbo build",
+    "typecheck": "turbo typecheck",
+    "test": "turbo test",
+    "clean": "turbo clean",
+    "rebuild-native": "node scripts/rebuild-electron-native.mjs",
+    "package": "pnpm --filter nexusdesk package",
+    "make": "pnpm --filter nexusdesk make"
+  },
+  "devDependencies": {
+    "turbo": "^2.5.0",
+    "typescript": "^5.9.0",
+    "@biomejs/biome": "^1.9.0"
+  },
+  "engines": { "node": ">=20 <23", "pnpm": ">=10" },
+  "packageManager": "pnpm@10.34.4"
+}

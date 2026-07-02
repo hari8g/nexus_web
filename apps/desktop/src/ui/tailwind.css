@@ -1,0 +1,574 @@
+@import 'tailwindcss';
+
+/* ─── Theme variables ───────────────────────────────────────────────────── */
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+
+  --nexus-bg-base: #f7f8fc;
+  --nexus-bg-elevated: #ffffff;
+  --nexus-bg-surface: #eef0f6;
+  --nexus-bg-overlay: #e4e7f0;
+  --nexus-bg-sidebar: #f0f2f8;
+  --nexus-bg-highlight: rgba(99, 102, 241, 0.06);
+  --nexus-bg-canvas: #fafbff;
+
+  --nexus-fg-primary: #0f1222;
+  --nexus-fg-secondary: #4b5568;
+  --nexus-fg-tertiary: #8b93a7;
+  --nexus-fg-disabled: #b8beca;
+
+  --nexus-border-subtle: rgba(15, 18, 34, 0.06);
+  --nexus-border-default: rgba(15, 18, 34, 0.1);
+  --nexus-border-strong: rgba(15, 18, 34, 0.16);
+
+  --nexus-accent: #6366f1;
+  --nexus-accent-hover: #4f46e5;
+  --nexus-accent-muted: rgba(99, 102, 241, 0.12);
+  --nexus-accent-glow: rgba(99, 102, 241, 0.22);
+  --nexus-violet: #8b5cf6;
+  --nexus-gradient: linear-gradient(135deg, #6366f1 0%, #8b5cf6 55%, #a855f7 100%);
+  --nexus-gradient-subtle: linear-gradient(
+    135deg,
+    rgba(99, 102, 241, 0.08) 0%,
+    rgba(139, 92, 246, 0.04) 100%
+  );
+  --nexus-shadow-sm: 0 1px 2px rgba(15, 18, 34, 0.04);
+  --nexus-shadow-md: 0 4px 16px rgba(15, 18, 34, 0.06);
+  --nexus-shadow-lg: 0 12px 40px rgba(15, 18, 34, 0.08);
+  --nexus-shadow-glow: 0 0 0 1px rgba(99, 102, 241, 0.08), 0 8px 32px rgba(99, 102, 241, 0.12);
+
+  /* MPS logo — light */
+  --mps-gradient: linear-gradient(135deg, #6366f1 0%, #7c3aed 42%, #a855f7 88%, #c084fc 100%);
+  --mps-gradient-soft: linear-gradient(
+    145deg,
+    rgba(99, 102, 241, 0.55) 0%,
+    rgba(139, 92, 246, 0.35) 50%,
+    rgba(168, 85, 247, 0.2) 100%
+  );
+  --mps-surface-border: rgba(255, 255, 255, 0.62);
+  --mps-surface-highlight: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.72) 0%,
+    rgba(255, 255, 255, 0.08) 38%,
+    transparent 62%
+  );
+  --mps-shimmer: rgba(255, 255, 255, 0.72);
+  --mps-orbit-stroke: rgba(99, 102, 241, 0.42);
+  --mps-orbit-stroke-alt: rgba(168, 85, 247, 0.28);
+  --mps-ambient-color: rgba(99, 102, 241, 0.34);
+  --mps-ambient-spread: 0.55;
+  --mps-shadow: 0 0 0 1px rgba(99, 102, 241, 0.14), 0 10px 28px rgba(99, 102, 241, 0.22),
+    0 2px 8px rgba(15, 18, 34, 0.08);
+  --mps-letter-shadow: 0 1px 2px rgba(15, 18, 34, 0.28);
+  --mps-frame-bg: color-mix(in srgb, var(--nexus-bg-elevated) 88%, transparent);
+  --mps-frame-ring: color-mix(in srgb, var(--nexus-accent) 14%, transparent);
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --nexus-bg-base: #09090d;
+  --nexus-bg-elevated: #111118;
+  --nexus-bg-surface: #18181f;
+  --nexus-bg-overlay: #22222c;
+  --nexus-bg-sidebar: #0e0e13;
+  --nexus-bg-highlight: rgba(129, 140, 248, 0.08);
+  --nexus-bg-canvas: #0c0c11;
+
+  --nexus-fg-primary: #eef0f6;
+  --nexus-fg-secondary: #a8afc0;
+  --nexus-fg-tertiary: #6b7288;
+  --nexus-fg-disabled: #454a5c;
+
+  --nexus-border-subtle: rgba(255, 255, 255, 0.05);
+  --nexus-border-default: rgba(255, 255, 255, 0.08);
+  --nexus-border-strong: rgba(255, 255, 255, 0.14);
+
+  --nexus-accent: #818cf8;
+  --nexus-accent-hover: #a5b4fc;
+  --nexus-accent-muted: rgba(129, 140, 248, 0.14);
+  --nexus-accent-glow: rgba(129, 140, 248, 0.28);
+  --nexus-violet: #a78bfa;
+  --nexus-gradient: linear-gradient(135deg, #6366f1 0%, #8b5cf6 50%, #c084fc 100%);
+  --nexus-gradient-subtle: linear-gradient(
+    135deg,
+    rgba(99, 102, 241, 0.12) 0%,
+    rgba(139, 92, 246, 0.06) 100%
+  );
+  --nexus-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --nexus-shadow-md: 0 4px 20px rgba(0, 0, 0, 0.32);
+  --nexus-shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.4);
+  --nexus-shadow-glow: 0 0 0 1px rgba(129, 140, 248, 0.12), 0 8px 40px rgba(99, 102, 241, 0.18);
+
+  /* MPS logo — dark */
+  --mps-gradient: linear-gradient(135deg, #6366f1 0%, #8b5cf6 38%, #a78bfa 72%, #e9d5ff 100%);
+  --mps-gradient-soft: linear-gradient(
+    145deg,
+    rgba(129, 140, 248, 0.65) 0%,
+    rgba(139, 92, 246, 0.4) 50%,
+    rgba(196, 181, 253, 0.18) 100%
+  );
+  --mps-surface-border: rgba(255, 255, 255, 0.14);
+  --mps-surface-highlight: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.34) 0%,
+    rgba(255, 255, 255, 0.06) 36%,
+    transparent 58%
+  );
+  --mps-shimmer: rgba(255, 255, 255, 0.38);
+  --mps-orbit-stroke: rgba(167, 139, 250, 0.55);
+  --mps-orbit-stroke-alt: rgba(129, 140, 248, 0.32);
+  --mps-ambient-color: rgba(129, 140, 248, 0.48);
+  --mps-ambient-spread: 0.72;
+  --mps-shadow: 0 0 0 1px rgba(167, 139, 250, 0.16), 0 12px 36px rgba(99, 102, 241, 0.28),
+    0 4px 16px rgba(0, 0, 0, 0.35);
+  --mps-letter-shadow: 0 1px 10px rgba(0, 0, 0, 0.45);
+  --mps-frame-bg: color-mix(in srgb, var(--nexus-bg-elevated) 72%, transparent);
+  --mps-frame-ring: color-mix(in srgb, var(--nexus-accent) 22%, transparent);
+}
+
+/* ─── Design tokens ─────────────────────────────────────────────────────── */
+@theme {
+  --color-nexus-blue: var(--nexus-accent);
+  --color-nexus-purple: var(--nexus-violet);
+  --color-nexus-green: #34d399;
+  --color-nexus-amber: #fbbf24;
+  --color-nexus-red: #f87171;
+
+  --color-bg-base: var(--nexus-bg-base);
+  --color-bg-elevated: var(--nexus-bg-elevated);
+  --color-bg-surface: var(--nexus-bg-surface);
+  --color-bg-overlay: var(--nexus-bg-overlay);
+  --color-bg-sidebar: var(--nexus-bg-sidebar);
+  --color-bg-highlight: var(--nexus-bg-highlight);
+  --color-bg-canvas: var(--nexus-bg-canvas);
+
+  --color-fg-primary: var(--nexus-fg-primary);
+  --color-fg-secondary: var(--nexus-fg-secondary);
+  --color-fg-tertiary: var(--nexus-fg-tertiary);
+  --color-fg-disabled: var(--nexus-fg-disabled);
+
+  --color-border-subtle: var(--nexus-border-subtle);
+  --color-border-default: var(--nexus-border-default);
+  --color-border-strong: var(--nexus-border-strong);
+  --color-border-focus: var(--nexus-accent);
+
+  --color-tool-read: var(--nexus-accent);
+  --color-tool-edit: #34d399;
+  --color-tool-search: #c084fc;
+  --color-tool-run: #fb923c;
+  --color-tool-delete: #f87171;
+
+  --font-mono: 'JetBrains Mono', 'SF Mono', 'Fira Code', ui-monospace, monospace;
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+
+  --spacing-sidebar: 280px;
+  --spacing-filetree: 240px;
+  --spacing-titlebar: 44px;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+  --radius-2xl: 22px;
+}
+
+/* ─── Global resets ─────────────────────────────────────────────────────── */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  min-height: 0;
+}
+
+#root {
+  display: flex;
+  flex-direction: column;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--nexus-bg-base);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  color: var(--nexus-fg-primary);
+  line-height: 1.55;
+  letter-spacing: -0.011em;
+  overflow: hidden;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+}
+
+/* ─── NexusDesk UI primitives ─────────────────────────────────────────── */
+.nexus-shell {
+  background:
+    radial-gradient(ellipse 80% 50% at 50% -20%, var(--nexus-accent-glow), transparent 55%),
+    radial-gradient(ellipse 60% 40% at 100% 0%, rgba(139, 92, 246, 0.06), transparent 50%),
+    var(--nexus-bg-base);
+}
+
+.nexus-panel-sidebar {
+  background: var(--nexus-bg-sidebar);
+  border-color: var(--nexus-border-subtle);
+}
+
+.nexus-panel-rail {
+  background: color-mix(in srgb, var(--nexus-bg-sidebar) 92%, var(--nexus-bg-base));
+}
+
+.nexus-canvas {
+  background:
+    radial-gradient(ellipse 70% 50% at 50% 100%, var(--nexus-accent-muted), transparent 60%),
+    var(--nexus-bg-canvas);
+}
+
+.nexus-glass {
+  background: color-mix(in srgb, var(--nexus-bg-elevated) 78%, transparent);
+  backdrop-filter: blur(20px) saturate(1.5);
+  -webkit-backdrop-filter: blur(20px) saturate(1.5);
+  border: 1px solid var(--nexus-border-subtle);
+}
+
+.nexus-brand-mark {
+  background: var(--nexus-gradient);
+  box-shadow: var(--nexus-shadow-glow);
+}
+
+/* ─── MPS logo ──────────────────────────────────────────────────────────── */
+@keyframes mps-gradient-drift {
+  0%,
+  100% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+}
+
+@keyframes mps-ambient-breathe {
+  0%,
+  100% {
+    opacity: calc(var(--mps-ambient-spread) * 0.72);
+    transform: scale(0.94);
+  }
+  50% {
+    opacity: var(--mps-ambient-spread);
+    transform: scale(1.06);
+  }
+}
+
+@keyframes mps-orbit-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes mps-orbit-spin-reverse {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes mps-shimmer-pass {
+  0% {
+    transform: translateX(-130%) skewX(-12deg);
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  38% {
+    opacity: 1;
+  }
+  52% {
+    transform: translateX(130%) skewX(-12deg);
+    opacity: 0;
+  }
+  100% {
+    transform: translateX(130%) skewX(-12deg);
+    opacity: 0;
+  }
+}
+
+@keyframes mps-float {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-2px);
+  }
+}
+
+.mps-logo-root {
+  perspective: 900px;
+  transform-style: preserve-3d;
+}
+
+.mps-logo-ambient {
+  background: radial-gradient(circle, var(--mps-ambient-color) 0%, transparent 68%);
+  filter: blur(10px);
+  animation: mps-ambient-breathe 5.5s ease-in-out infinite;
+}
+
+.mps-logo-surface {
+  background: var(--mps-gradient);
+  background-size: 220% 220%;
+  border: 1px solid var(--mps-surface-border);
+  box-shadow: var(--mps-shadow);
+  animation: mps-gradient-drift 9s ease-in-out infinite;
+}
+
+.mps-logo-highlight {
+  background: var(--mps-surface-highlight);
+}
+
+.mps-logo-shimmer {
+  background: linear-gradient(
+    105deg,
+    transparent 38%,
+    var(--mps-shimmer) 50%,
+    transparent 62%
+  );
+  animation: mps-shimmer-pass 4.8s ease-in-out infinite;
+}
+
+.mps-logo-orbit {
+  animation: mps-orbit-spin 14s linear infinite;
+}
+
+.mps-logo-orbit-reverse {
+  animation: mps-orbit-spin-reverse 22s linear infinite;
+}
+
+.mps-logo-letters {
+  color: #fff;
+  text-shadow: var(--mps-letter-shadow);
+  font-variant-numeric: tabular-nums;
+}
+
+.mps-logo-float {
+  animation: mps-float 5s ease-in-out infinite;
+}
+
+.mps-logo-frame {
+  background: var(--mps-frame-bg);
+  border: 1px solid var(--mps-frame-ring);
+  box-shadow:
+    var(--nexus-shadow-sm),
+    inset 0 1px 0 color-mix(in srgb, white 8%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mps-logo-ambient,
+  .mps-logo-surface,
+  .mps-logo-shimmer,
+  .mps-logo-orbit,
+  .mps-logo-orbit-reverse,
+  .mps-logo-float {
+    animation: none !important;
+  }
+}
+
+.nexus-brand-text {
+  background: var(--nexus-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.nexus-section-label {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--nexus-fg-tertiary);
+}
+
+.nexus-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  border-radius: var(--radius-md);
+  padding: 0.5rem 0.625rem;
+  font-size: 13px;
+  color: var(--nexus-fg-secondary);
+  transition:
+    background 150ms ease,
+    color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.nexus-nav-item:hover {
+  background: var(--nexus-bg-highlight);
+  color: var(--nexus-fg-primary);
+}
+
+.nexus-nav-item-active {
+  background: var(--nexus-accent-muted);
+  color: var(--nexus-accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--nexus-accent) 18%, transparent);
+}
+
+.nexus-input {
+  width: 100%;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--nexus-border-default);
+  background: color-mix(in srgb, var(--nexus-bg-elevated) 88%, transparent);
+  padding: 0.5rem 0.75rem;
+  font-size: 12px;
+  color: var(--nexus-fg-primary);
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease,
+    background 150ms ease;
+}
+
+.nexus-input:focus {
+  border-color: color-mix(in srgb, var(--nexus-accent) 40%, transparent);
+  box-shadow: 0 0 0 3px var(--nexus-accent-muted);
+  background: var(--nexus-bg-elevated);
+  outline: none;
+}
+
+.nexus-input::placeholder {
+  color: var(--nexus-fg-tertiary);
+}
+
+.nexus-composer {
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--nexus-border-default);
+  background: var(--nexus-bg-elevated);
+  box-shadow: var(--nexus-shadow-md);
+  transition:
+    border-color 180ms ease,
+    box-shadow 180ms ease;
+}
+
+.nexus-composer:focus-within {
+  border-color: color-mix(in srgb, var(--nexus-accent) 35%, transparent);
+  box-shadow: var(--nexus-shadow-glow);
+}
+
+.nexus-message-user {
+  border-radius: var(--radius-lg);
+  border: 1px solid color-mix(in srgb, var(--nexus-accent) 16%, transparent);
+  background: var(--nexus-gradient-subtle);
+  padding: 0.75rem 1rem;
+  box-shadow: var(--nexus-shadow-sm);
+}
+
+.nexus-message-assistant {
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--nexus-border-subtle);
+  background: color-mix(in srgb, var(--nexus-bg-elevated) 90%, transparent);
+  padding: 0.75rem 1rem;
+  box-shadow: var(--nexus-shadow-sm);
+}
+
+.nexus-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  border-radius: 9999px;
+  border: 1px solid var(--nexus-border-subtle);
+  background: var(--nexus-bg-elevated);
+  padding: 0.125rem 0.5rem;
+  font-size: 11px;
+  color: var(--nexus-fg-secondary);
+}
+
+.nexus-btn-primary {
+  background: var(--nexus-gradient);
+  color: white;
+  box-shadow: var(--nexus-shadow-glow);
+  transition:
+    opacity 150ms ease,
+    transform 100ms ease,
+    box-shadow 150ms ease;
+}
+
+.nexus-btn-primary:hover:not(:disabled) {
+  opacity: 0.92;
+  box-shadow:
+    var(--nexus-shadow-glow),
+    0 12px 32px rgba(99, 102, 241, 0.22);
+}
+
+.nexus-btn-primary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.glass-card {
+  background: color-mix(in srgb, var(--nexus-bg-elevated) 82%, transparent);
+  backdrop-filter: blur(24px) saturate(1.4);
+  -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  border: 1px solid var(--nexus-border-default);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--nexus-shadow-lg);
+}
+
+.glass-panel {
+  background: color-mix(in srgb, var(--nexus-bg-elevated) 88%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid var(--nexus-border-subtle);
+}
+
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--nexus-border-default);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--nexus-border-strong);
+}
+
+code,
+pre {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--nexus-accent) 28%, transparent);
+}
+
+.titlebar-drag-region {
+  -webkit-app-region: drag;
+  height: var(--spacing-titlebar);
+}
+
+.titlebar-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+.traffic-light-gutter {
+  padding-left: 76px;
+}

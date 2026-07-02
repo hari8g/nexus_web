@@ -1,0 +1,22 @@
+{
+  "name": "@nexus/meeting-agent",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": { ".": { "import": "./dist/index.js", "types": "./dist/index.d.ts" } },
+  "scripts": {
+    "build": "tsc --project tsconfig.json",
+    "dev": "tsc --project tsconfig.json --watch",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@nexus/llm-gateway": "workspace:*",
+    "@nexus/shared-types": "workspace:*"
+  },
+  "devDependencies": {
+    "@nexus/shared-types": "workspace:*",
+    "@types/node": "^22.10.2",
+    "typescript": "^5.9.0"
+  }
+}

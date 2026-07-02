@@ -1,0 +1,56 @@
+name: Build NexusDesk
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-mac:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with: { version: '10' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '20', cache: 'pnpm' }
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter nexusdesk run build:deps
+      - run: pnpm --filter nexusdesk run build
+      - run: pnpm --filter nexusdesk run rebuild-native
+      - run: pnpm --filter nexusdesk run make
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexusdesk-mac
+          path: apps/desktop/out/make/**/*.dmg
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with: { version: '10' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '20', cache: 'pnpm' }
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter nexusdesk run build:deps
+      - run: pnpm --filter nexusdesk run build
+      - run: pnpm --filter nexusdesk run rebuild-native
+      - run: pnpm --filter nexusdesk run make
+        env:
+          WINDOWS_CERT_FILE: ${{ secrets.WINDOWS_CERT_FILE }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexusdesk-windows
+          path: apps/desktop/out/make/squirrel.windows/**/*.exe

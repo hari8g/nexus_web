@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+out/
+.turbo/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Logs and OS
+*.log
+.DS_Store
+
+# Editor
+.idea/
+.vscode/
+
+# Electron / Forge
+apps/desktop/out/
+
+# Vite
+**/.vite/
+
+# Native build artifacts
+*.node

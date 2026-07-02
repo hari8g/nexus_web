@@ -1,0 +1,1336 @@
+import { v4 as uuidv4 } from 'uuid';
+import path from 'path';
+import { approvalTypeOfBuiltinToolName, getErrorMessage, } from '@nexus/shared-types';
+import { createNoopUsageMetering } from './usage-metering.js';
+import { completeRemainingPlanItems, findLatestPlanMessageIdx, generateAgentPlan, markPlanItemDoneForTool, skipRemainingPlanItems, } from './agent-plan.js';
+import { shouldSkipDuplicateFileRead, recordFileReadSize, buildRepeatFileReadHint } from './file-read-dedup.js';
+import { buildRepeatEditHint, buildLargeFileEditHint, trackFileEdit } from './agent-edit-hints.js';
+import { buildAgentTailHints, buildExplorationBudgetHint, buildRepeatReadHint, createReadOnlyCallCounts, trackReadOnlyCall, } from './agent-read-hints.js';
+import { getAgentLoopLimits } from './agent-loop-settings.js';
+import { getLlmStreamStallTimeoutMs } from './agent-loop-limits.js';
+import { shouldGenerateAgentPlan, shouldUseParallelReadBatching } from './light-agent.js';
+import { buildEditCompletionHint, createEditCompletionTracker, isEditToolName, isMissingEditContentError, markInterruptedEditTool, markTruncatedEditTool, markFailedEditAttempt, needsEditCompletion, MAX_EDIT_COMPLETION_NUDGES, } from './agent-edit-completion-hints.js';
+import { buildSandboxVerificationHint, createSandboxVerificationTracker, markSandboxCodeChange, markSandboxVerified, MAX_SANDBOX_VERIFICATION_NUDGES, needsSandboxVerification, } from './agent-verification-hints.js';
+import { errorEditDiagnostic, logEditDiagnostic, pathForLog, shouldTraceEditToolCall, summarizeEditToolCall, warnEditDiagnostic, } from './agent-edit-diagnostics.js';
+import { clearProviderRateLimitCooldown, formatRateLimitCooldownMessage, getLLMRetryDelayMs, getMaxLLMRetryAttempts, getProviderRateLimitCooldownMs, isRateLimitLLMError, isStreamStallLLMError, recordProviderRateLimitHit, shouldForceAggressiveTrimOnRetry, } from './llm-rate-limit.js';
+import { buildReadToolBatch, discoverAdditionalReadTools, isReadOnlyBatchTool, toolCallDedupKey, } from './parallel-read-batch.js';
+import { isCompactableToolName } from './tool-result-compaction.js';
+import { extractRememberIntent, isRememberOnlyMessage, MEMORY_SAVED_CONFIRMATION } from './memory-intent.js';
+import { isABuiltinToolName } from './prompts.js';
+import { rewriteFileContents } from './file-edits.js';
+const CHAT_RETRIES = 3;
+const RETRY_DELAY = 2500;
+const AGENT_ANTHROPIC_OUTPUT_TOKENS = 32_768;
+const isLikelyOutputTruncated = (outputTokens, maxOutputTokens) => {
+    if (!outputTokens || !maxOutputTokens) {
+        return false;
+    }
+    return outputTokens >= maxOutputTokens - 32;
+};
+const emptyAgentRunTokenTotals = () => ({
+    turns: 0,
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    totalCacheReadTokens: 0,
+    totalCacheWriteTokens: 0,
+});
+const addUsageToRunTotals = (totals, usage) => {
+    if (!usage) {
+        return;
+    }
+    totals.turns += 1;
+    totals.totalInputTokens += usage.inputTokens;
+    totals.totalOutputTokens += usage.outputTokens;
+    totals.totalCacheReadTokens += usage.cacheReadTokens;
+    totals.totalCacheWriteTokens += usage.cacheWriteTokens ?? 0;
+};
+const formatAgentRunTokenSummary = (totals) => {
+    const cacheReadRatio = totals.totalInputTokens > 0 ? totals.totalCacheReadTokens / totals.totalInputTokens : 0;
+    return `[Trove agent token usage] turns=${totals.turns} input=${totals.totalInputTokens} output=${totals.totalOutputTokens} cache_read=${totals.totalCacheReadTokens} cache_read_ratio=${cacheReadRatio.toFixed(3)}`;
+};
+const timeout = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+export class AgentLoop {
+    id;
+    thread;
+    settings;
+    toolsService;
+    messageConverter;
+    llmAdapter;
+    callbacks;
+    riafService;
+    usageMetering;
+    deliveryService;
+    filesChangedThisRun = new Set();
+    currentRequestId = null;
+    isCancelled = false;
+    isRunningAgent = false;
+    interruptedWhenIdle = false;
+    streamPhase = null;
+    llmStreamInfo = null;
+    contextWasTrimmed = false;
+    toolInterrupt = null;
+    pendingToolApproval = null;
+    pendingApprovalType = 'edits';
+    forceAgentPlanNextRun = false;
+    toolErrMsgs = {
+        rejected: 'Tool call was rejected by the user.',
+        interrupted: 'Tool call was interrupted by the user.',
+        errWhenStringifying: (error) => `Tool call succeeded, but there was an error stringifying the output.\n${getErrorMessage(error)}`,
+    };
+    constructor(opts) {
+        this.id = opts.id ?? uuidv4();
+        this.thread = opts.thread ?? {
+            id: this.id,
+            displayName: null,
+            messages: [],
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+        };
+        this.settings = opts.settings;
+        void opts.llmGateway;
+        this.toolsService = opts.toolsService;
+        this.messageConverter = opts.messageConverter;
+        this.llmAdapter = opts.llmAdapter;
+        this.callbacks = opts.callbacks;
+        this.riafService = opts.riafService;
+        this.usageMetering = opts.usageMetering ?? createNoopUsageMetering();
+        this.deliveryService = opts.deliveryService;
+        this.deliveryService.setOnChange((delivery) => {
+            this.callbacks.onDeliveryChange(delivery);
+        });
+    }
+    get currentThread() {
+        return this.thread;
+    }
+    updateSettings(settings) {
+        this.settings = settings;
+        this.toolsService.updateSettings(settings);
+    }
+    mergeWorkspaceRoots(paths) {
+        const root = paths[0];
+        if (!root)
+            return;
+        this.setWorkspaceRoot(root);
+    }
+    setWorkspaceRoot(rootPath) {
+        const normalized = path.resolve(rootPath);
+        this.toolsService.setWorkspaceRoot(normalized);
+    }
+    async rewindToCheckpoint(checkpointIdx) {
+        this.cancel();
+        const checkpoint = this.thread.messages[checkpointIdx];
+        if (!checkpoint || checkpoint.role !== 'checkpoint') {
+            throw new Error(`Invalid checkpoint index: ${checkpointIdx}`);
+        }
+        for (const [filePath, content] of Object.entries(checkpoint.fileSnapshotsOfPath)) {
+            if (content !== undefined) {
+                await rewriteFileContents(filePath, content);
+            }
+        }
+        this.thread = {
+            ...this.thread,
+            messages: this.thread.messages.slice(0, checkpointIdx + 1),
+            updatedAt: Date.now(),
+        };
+        this.pendingToolApproval = null;
+        this.callbacks.onStateChange(this.thread);
+        this.callbacks.onStreamStateChange({ type: 'idle' });
+        this.callbacks.onIdleStatusChange(null);
+    }
+    async _addUserCheckpoint() {
+        const fileSnapshotsOfPath = await this.toolsService.buildUserCheckpointSnapshots();
+        this._appendMessage({
+            role: 'checkpoint',
+            type: 'user_edit',
+            fileSnapshotsOfPath,
+        });
+    }
+    async editUserMessage(messageIdx, content) {
+        if (this.isRunningAgent) {
+            this.cancel();
+        }
+        const message = this.thread.messages[messageIdx];
+        if (!message || message.role !== 'user') {
+            throw new Error(`Cannot edit message at index ${messageIdx}: not a user message`);
+        }
+        const stagingSelections = message.stagingSelections ?? null;
+        this.thread = {
+            ...this.thread,
+            messages: this.thread.messages.slice(0, messageIdx),
+            updatedAt: Date.now(),
+        };
+        this.callbacks.onStateChange(this.thread);
+        await this.sendMessage(content, stagingSelections ?? undefined);
+    }
+    _showError(error) {
+        this._appendMessage({
+            role: 'assistant',
+            displayContent: error,
+            reasoning: '',
+            anthropicReasoning: null,
+        });
+        this.callbacks.onError(error);
+    }
+    async sendMessage(content, stagingSelections, options) {
+        if (this.isRunningAgent) {
+            return;
+        }
+        this.forceAgentPlanNextRun = options?.forceAgentPlan === true;
+        this.isCancelled = false;
+        this.interruptedWhenIdle = false;
+        const rememberFact = extractRememberIntent(content);
+        if (rememberFact && this.riafService) {
+            try {
+                await this.riafService.appendToUserMemory(rememberFact);
+                if (isRememberOnlyMessage(content)) {
+                    this._appendMessage({
+                        role: 'assistant',
+                        displayContent: MEMORY_SAVED_CONFIRMATION,
+                        reasoning: '',
+                        anthropicReasoning: null,
+                    });
+                    return;
+                }
+            }
+            catch (err) {
+                this._showError(`Could not save to Trove memory: ${getErrorMessage(err)}`);
+            }
+        }
+        await this._addUserCheckpoint();
+        this._appendMessage({
+            role: 'user',
+            content,
+            displayContent: content,
+            stagingSelections: stagingSelections ?? null,
+        });
+        await this._runChatAgent({});
+    }
+    cancel() {
+        this.isCancelled = true;
+        this.interruptedWhenIdle = true;
+        if (this.currentRequestId) {
+            this.llmAdapter.abort(this.currentRequestId);
+            this.currentRequestId = null;
+        }
+        if (this.streamPhase === 'llm' && this.llmStreamInfo) {
+            const { displayContentSoFar, reasoningSoFar, toolCallSoFar } = this.llmStreamInfo;
+            this._appendMessage({
+                role: 'assistant',
+                displayContent: displayContentSoFar,
+                reasoning: reasoningSoFar,
+                anthropicReasoning: null,
+            });
+            if (toolCallSoFar) {
+                this._appendMessage({
+                    role: 'interrupted_streaming_tool',
+                    name: toolCallSoFar.name,
+                    mcpServerName: undefined,
+                });
+            }
+        }
+        else if (this.streamPhase === 'tool' && this.toolInterrupt) {
+            this.toolInterrupt();
+        }
+        else if (this.streamPhase === 'awaiting_user') {
+            this.rejectPendingTool();
+        }
+        this._skipRemainingPlanItems();
+        this._finishRun(null);
+    }
+    clearDelivery() {
+        this.deliveryService.clearDelivery(this.thread.id);
+    }
+    async approvePendingTool() {
+        if (!this.pendingToolApproval) {
+            return;
+        }
+        const callThisToolFirst = this.pendingToolApproval;
+        this.pendingToolApproval = null;
+        this.isCancelled = false;
+        this.interruptedWhenIdle = false;
+        await this._runChatAgent({ callThisToolFirst });
+    }
+    rejectPendingTool() {
+        if (!this.pendingToolApproval) {
+            const lastMsg = this.thread.messages[this.thread.messages.length - 1];
+            if (!(lastMsg?.role === 'tool' && lastMsg.type === 'tool_request')) {
+                return;
+            }
+            this._rejectToolMessage(lastMsg);
+            this._finishRun(null);
+            return;
+        }
+        this._rejectToolMessage(this.pendingToolApproval);
+        this.pendingToolApproval = null;
+        this._finishRun(null);
+    }
+    _currentModelSelectionProps() {
+        const modelSelection = this.settings.modelSelectionOfFeature.Chat ?? null;
+        const modelSelectionOptions = modelSelection
+            ? this.settings.optionsOfModelSelection.Chat?.[modelSelection.providerName]?.[modelSelection.modelName]
+            : undefined;
+        return { modelSelection, modelSelectionOptions };
+    }
+    _appendMessage(msg) {
+        this.thread = {
+            ...this.thread,
+            messages: [...this.thread.messages, msg],
+            updatedAt: Date.now(),
+        };
+        this.callbacks.onStateChange(this.thread);
+    }
+    _editMessageAt(messageIdx, newMessage) {
+        this.thread = {
+            ...this.thread,
+            messages: [
+                ...this.thread.messages.slice(0, messageIdx),
+                newMessage,
+                ...this.thread.messages.slice(messageIdx + 1),
+            ],
+            updatedAt: Date.now(),
+        };
+        this.callbacks.onStateChange(this.thread);
+    }
+    _swapOutStreamingToolWithResult(tool) {
+        const messages = this.thread.messages;
+        if (tool.id) {
+            for (let i = messages.length - 1; i >= 0; i--) {
+                const msg = messages[i];
+                if (msg.role === 'tool' && msg.id === tool.id && msg.type !== 'invalid_params') {
+                    this._editMessageAt(i, tool);
+                    return true;
+                }
+            }
+        }
+        const lastMsg = messages[messages.length - 1];
+        if (lastMsg?.role === 'tool' && lastMsg.type !== 'invalid_params') {
+            this._editMessageAt(messages.length - 1, tool);
+            return true;
+        }
+        return false;
+    }
+    _updateLatestTool(tool, opts) {
+        if (opts?.batchInsert && tool.type === 'running_now') {
+            this._appendMessage(tool);
+            return;
+        }
+        if (this._swapOutStreamingToolWithResult(tool)) {
+            return;
+        }
+        this._appendMessage(tool);
+    }
+    _setIdleStatus(title, detail) {
+        this.streamPhase = 'idle';
+        this.callbacks.onStreamStateChange({ type: 'idle' });
+        this.callbacks.onIdleStatusChange({ title, detail });
+    }
+    _setStreamStateLlm(requestId) {
+        this.streamPhase = 'llm';
+        this.currentRequestId = requestId;
+        this.callbacks.onStreamStateChange({ type: 'llm', requestId });
+    }
+    _setStreamStateTool(toolName, toolId) {
+        this.streamPhase = 'tool';
+        this.callbacks.onStreamStateChange({ type: 'tool', toolName, toolId });
+    }
+    _setStreamStateAwaitingUser(approvalType) {
+        this.streamPhase = 'awaiting_user';
+        this.pendingApprovalType = approvalType;
+        this.callbacks.onStreamStateChange({ type: 'awaiting_user', approvalType });
+        this.callbacks.onIdleStatusChange(null);
+    }
+    _finishRun(awaitingUser) {
+        this.isRunningAgent = false;
+        this.forceAgentPlanNextRun = false;
+        this.currentRequestId = null;
+        this.llmStreamInfo = null;
+        this.toolInterrupt = null;
+        if (awaitingUser) {
+            this._setStreamStateAwaitingUser(this.pendingApprovalType);
+            return;
+        }
+        this.streamPhase = null;
+        this.callbacks.onIdleStatusChange(null);
+        this.callbacks.onStreamStateChange({ type: 'idle' });
+    }
+    _trackFileChangeForDelivery(toolName, toolParams) {
+        if (toolName === 'edit_file' || toolName === 'rewrite_file') {
+            const filePath = toolParams.path;
+            this.filesChangedThisRun.add(filePath);
+        }
+        else if (toolName === 'create_file_or_folder') {
+            const createParams = toolParams;
+            if (!createParams.isFolder) {
+                this.filesChangedThisRun.add(createParams.path);
+            }
+        }
+    }
+    async _finalizeDeliveryAtEndOfRun() {
+        const threadId = this.thread.id;
+        const filesChanged = [...this.filesChangedThisRun];
+        const pendingDiffCount = filesChanged.length;
+        if (pendingDiffCount >= 1) {
+            await this.deliveryService.bootstrapPreview(threadId);
+        }
+        else {
+            this.deliveryService.finalizeDelivery(threadId);
+            const delivery = this.deliveryService.getDelivery(threadId);
+            if (delivery?.previewUrl) {
+                await this.deliveryService.ensurePreviewLive(threadId);
+            }
+        }
+        if (pendingDiffCount >= 1) {
+            this.deliveryService.setPendingDiffs(threadId, pendingDiffCount, filesChanged);
+        }
+        const nextSteps = this.deliveryService.getNextStepsMessage(threadId);
+        if (nextSteps) {
+            this._appendMessage({
+                role: 'assistant',
+                displayContent: nextSteps,
+                reasoning: '',
+                anthropicReasoning: null,
+            });
+        }
+    }
+    _markPlanItemDone(toolName, toolParams) {
+        const planIdx = findLatestPlanMessageIdx(this.thread.messages);
+        if (planIdx === -1) {
+            return;
+        }
+        const planMessage = this.thread.messages[planIdx];
+        if (planMessage.role !== 'plan') {
+            return;
+        }
+        this._editMessageAt(planIdx, markPlanItemDoneForTool(planMessage, toolName, toolParams));
+    }
+    _skipRemainingPlanItems() {
+        const planIdx = findLatestPlanMessageIdx(this.thread.messages);
+        if (planIdx === -1) {
+            return;
+        }
+        const planMessage = this.thread.messages[planIdx];
+        if (planMessage.role !== 'plan') {
+            return;
+        }
+        if (!planMessage.items.some((item) => item.status === 'pending')) {
+            return;
+        }
+        this._editMessageAt(planIdx, skipRemainingPlanItems(planMessage));
+    }
+    _completeRemainingPlanItems() {
+        const planIdx = findLatestPlanMessageIdx(this.thread.messages);
+        if (planIdx === -1) {
+            return;
+        }
+        const planMessage = this.thread.messages[planIdx];
+        if (planMessage.role !== 'plan') {
+            return;
+        }
+        if (!planMessage.items.some((item) => item.status === 'pending')) {
+            return;
+        }
+        this._editMessageAt(planIdx, completeRemainingPlanItems(planMessage));
+    }
+    _rejectToolMessage(lastMsg) {
+        const { name, id, rawParams, params, mcpServerName } = lastMsg;
+        this._updateLatestTool({
+            role: 'tool',
+            type: 'rejected',
+            params,
+            name,
+            content: this.toolErrMsgs.rejected,
+            result: null,
+            id,
+            rawParams,
+            mcpServerName,
+        });
+    }
+    _runToolCall = async (toolName, toolId, mcpServerName, opts) => {
+        let toolParams;
+        let toolResult;
+        let toolResultStr;
+        const isBuiltInTool = isABuiltinToolName(toolName);
+        if (!isBuiltInTool) {
+            this._updateLatestTool({
+                role: 'tool',
+                type: 'tool_error',
+                params: opts.unvalidatedToolParams,
+                result: 'MCP tools are not supported in this environment.',
+                name: toolName,
+                content: 'MCP tools are not supported in this environment.',
+                id: toolId,
+                rawParams: opts.unvalidatedToolParams,
+                mcpServerName,
+            }, { batchInsert: opts.batchInsert });
+            return { status: 'error' };
+        }
+        if (!opts.preapproved) {
+            try {
+                toolParams = this.toolsService.validateParams[toolName](opts.unvalidatedToolParams);
+            }
+            catch (error) {
+                const errorMessage = getErrorMessage(error);
+                console.error(`[Trove tool] ${toolName} failed:`, errorMessage);
+                if (isEditToolName(toolName)) {
+                    errorEditDiagnostic('tool_validate_fail', {
+                        toolName,
+                        toolId,
+                        error: errorMessage,
+                        rawParamKeys: Object.keys(opts.unvalidatedToolParams).join(','),
+                    });
+                }
+                this._appendMessage({
+                    role: 'tool',
+                    type: 'invalid_params',
+                    rawParams: opts.unvalidatedToolParams,
+                    result: null,
+                    name: toolName,
+                    content: errorMessage,
+                    id: toolId,
+                    mcpServerName,
+                });
+                if (isEditToolName(toolName) && opts.editCompletionTracker) {
+                    markFailedEditAttempt(opts.editCompletionTracker);
+                }
+                return { status: 'invalid_params' };
+            }
+            if (isEditToolName(toolName)) {
+                logEditDiagnostic('tool_validate_ok', {
+                    toolName,
+                    toolId,
+                    uri: pathForLog(toolParams.path),
+                });
+            }
+            const approvalType = approvalTypeOfBuiltinToolName[toolName];
+            if (approvalType) {
+                const autoApprove = this.settings.globalSettings.autoApprove[approvalType];
+                this._appendMessage({
+                    role: 'tool',
+                    type: 'tool_request',
+                    content: '(Awaiting user permission...)',
+                    result: null,
+                    name: toolName,
+                    params: toolParams,
+                    id: toolId,
+                    rawParams: opts.unvalidatedToolParams,
+                    mcpServerName,
+                });
+                if (!autoApprove) {
+                    if (isEditToolName(toolName)) {
+                        warnEditDiagnostic('tool_approval_blocked', { toolName, toolId, approvalType });
+                    }
+                    this.pendingToolApproval = {
+                        role: 'tool',
+                        type: 'tool_request',
+                        content: '(Awaiting user permission...)',
+                        result: null,
+                        name: toolName,
+                        params: toolParams,
+                        id: toolId,
+                        rawParams: opts.unvalidatedToolParams,
+                        mcpServerName,
+                    };
+                    this.pendingApprovalType = approvalType;
+                    void this.callbacks.onApprovalRequired(toolName, toolId, `${toolName}: ${JSON.stringify(toolParams)}`);
+                    return { awaitingUserApproval: true };
+                }
+            }
+        }
+        else {
+            toolParams = opts.validatedParams;
+        }
+        let skippedFileReadMessage;
+        if (toolName === 'read_file' && opts.readOnlyCallCounts) {
+            const readParams = toolParams;
+            const skip = shouldSkipDuplicateFileRead(opts.readOnlyCallCounts.fileReads, readParams.path, readParams.startLine, readParams.endLine);
+            if (skip.skip) {
+                const cached = this.toolsService.readFileFromCache(readParams);
+                skippedFileReadMessage =
+                    cached ??
+                        `${skip.message}\n\n(Cached content unavailable — use the earlier read_file result in this thread.)`;
+            }
+        }
+        if (opts.readOnlyCallCounts) {
+            trackReadOnlyCall(opts.readOnlyCallCounts, toolName, opts.unvalidatedToolParams);
+        }
+        const runningTool = {
+            role: 'tool',
+            type: 'running_now',
+            name: toolName,
+            params: toolParams,
+            content: toolName === 'run_command' || toolName === 'run_persistent_command'
+                ? '(starting terminal sandbox…)'
+                : '(value not received yet...)',
+            result: null,
+            id: toolId,
+            rawParams: opts.unvalidatedToolParams,
+            mcpServerName,
+        };
+        this._updateLatestTool(runningTool, { batchInsert: opts.batchInsert });
+        if (isEditToolName(toolName)) {
+            logEditDiagnostic('tool_dispatch', {
+                toolName,
+                toolId,
+                uri: pathForLog(toolParams.path),
+            });
+        }
+        this._setStreamStateTool(toolName, toolId);
+        let interrupted = false;
+        let resolveInterruptor = () => { };
+        const interruptorPromise = new Promise((res) => {
+            resolveInterruptor = res;
+        });
+        let editCheckpointSnapshot = null;
+        const isTerminalTool = toolName === 'run_command' || toolName === 'run_persistent_command';
+        try {
+            if (skippedFileReadMessage !== undefined) {
+                resolveInterruptor(() => { });
+            }
+            else {
+                if (toolName === 'edit_file' || toolName === 'rewrite_file') {
+                    const editPath = toolParams.path;
+                    editCheckpointSnapshot = {
+                        [editPath]: await this.toolsService.readFileSnapshot(editPath),
+                    };
+                }
+                else if (toolName === 'create_file_or_folder') {
+                    const createParams = toolParams;
+                    if (!createParams.isFolder) {
+                        editCheckpointSnapshot = { [createParams.path]: undefined };
+                    }
+                }
+                const callPromise = this.toolsService.callTool[toolName](toolParams);
+                if (isTerminalTool) {
+                    this.toolsService.setLiveTerminalOutputHandler((cmd, output) => {
+                        this.deliveryService.handleLiveTerminalOutput(this.thread.id, cmd, output);
+                    });
+                    callPromise
+                        .then(({ interruptTool }) => {
+                        resolveInterruptor(() => {
+                            interrupted = true;
+                            interruptTool?.();
+                        });
+                    })
+                        .catch(() => {
+                        resolveInterruptor(() => { });
+                    });
+                }
+                const { result, interruptTool } = await callPromise;
+                if (toolName !== 'run_command' && toolName !== 'run_persistent_command') {
+                    resolveInterruptor(() => {
+                        interrupted = true;
+                        interruptTool?.();
+                    });
+                }
+                toolResult = await result;
+            }
+            void interruptorPromise.then((interrupt) => {
+                this.toolInterrupt = interrupt;
+            });
+            if (interrupted || this.isCancelled) {
+                return { interrupted: true };
+            }
+        }
+        catch (error) {
+            resolveInterruptor(() => { });
+            if (interrupted || this.isCancelled) {
+                return { interrupted: true };
+            }
+            const errorMessage = getErrorMessage(error);
+            if (isEditToolName(toolName)) {
+                errorEditDiagnostic('tool_execute_error', { toolName, toolId, error: errorMessage });
+            }
+            if (isEditToolName(toolName) && opts.editCompletionTracker) {
+                markFailedEditAttempt(opts.editCompletionTracker);
+            }
+            this._updateLatestTool({
+                role: 'tool',
+                type: 'tool_error',
+                params: toolParams,
+                result: errorMessage,
+                name: toolName,
+                content: errorMessage,
+                id: toolId,
+                rawParams: opts.unvalidatedToolParams,
+                mcpServerName,
+            }, { batchInsert: opts.batchInsert });
+            return { status: 'error' };
+        }
+        finally {
+            if (isTerminalTool) {
+                this.toolsService.setLiveTerminalOutputHandler(null);
+            }
+            this.toolInterrupt = null;
+        }
+        try {
+            if (skippedFileReadMessage !== undefined) {
+                toolResultStr = skippedFileReadMessage;
+            }
+            else {
+                toolResultStr = this.toolsService.stringOfResult[toolName](toolParams, toolResult);
+            }
+        }
+        catch (error) {
+            const errorMessage = this.toolErrMsgs.errWhenStringifying(error);
+            this._updateLatestTool({
+                role: 'tool',
+                type: 'tool_error',
+                params: toolParams,
+                result: errorMessage,
+                name: toolName,
+                content: errorMessage,
+                id: toolId,
+                rawParams: opts.unvalidatedToolParams,
+                mcpServerName,
+            }, { batchInsert: opts.batchInsert });
+            return { status: 'error' };
+        }
+        this._updateLatestTool({
+            role: 'tool',
+            type: 'success',
+            params: toolParams,
+            result: skippedFileReadMessage !== undefined
+                ? { fileContents: '', totalFileLen: 0, totalNumLines: 0, hasNextPage: false }
+                : toolResult,
+            name: toolName,
+            content: toolResultStr,
+            id: toolId,
+            rawParams: opts.unvalidatedToolParams,
+            mcpServerName,
+            compactable: isCompactableToolName(toolName),
+        }, { batchInsert: opts.batchInsert });
+        if (toolName === 'read_file' && opts.readOnlyCallCounts && toolResult && typeof toolResult === 'object' && 'totalFileLen' in toolResult) {
+            const readParams = toolParams;
+            recordFileReadSize(opts.readOnlyCallCounts.fileReads, readParams.path, toolResult.totalFileLen);
+        }
+        if (isEditToolName(toolName)) {
+            logEditDiagnostic('tool_execute_done', {
+                toolName,
+                toolId,
+                uri: pathForLog(toolParams.path),
+            });
+        }
+        this._markPlanItemDone(toolName, toolParams);
+        if (opts.fileEditCounts && (toolName === 'edit_file' || toolName === 'rewrite_file')) {
+            trackFileEdit(opts.fileEditCounts, toolName, toolParams);
+            this._trackFileChangeForDelivery(toolName, toolParams);
+            if (opts.editCompletionTracker) {
+                opts.editCompletionTracker.failedEditAttempts = 0;
+            }
+            if (opts.sandboxVerificationTracker) {
+                markSandboxCodeChange(opts.sandboxVerificationTracker);
+            }
+        }
+        else if (opts.sandboxVerificationTracker && toolName === 'create_file_or_folder') {
+            const createParams = toolParams;
+            if (!createParams.isFolder) {
+                markSandboxCodeChange(opts.sandboxVerificationTracker);
+                this._trackFileChangeForDelivery(toolName, toolParams);
+            }
+        }
+        if (editCheckpointSnapshot) {
+            this._appendMessage({
+                role: 'checkpoint',
+                type: 'tool_edit',
+                fileSnapshotsOfPath: editCheckpointSnapshot,
+            });
+        }
+        if (toolName === 'run_command') {
+            const runParams = toolParams;
+            const runResult = toolResult;
+            if (opts.sandboxVerificationTracker) {
+                markSandboxVerified(opts.sandboxVerificationTracker, runParams.command, runResult.result, runResult.resolveReason);
+            }
+            await this.deliveryService.handleTerminalToolResult(this.thread.id, 'run_command', runParams, runResult);
+        }
+        else if (toolName === 'run_persistent_command') {
+            const runParams = toolParams;
+            const runResult = toolResult;
+            if (opts.sandboxVerificationTracker) {
+                markSandboxVerified(opts.sandboxVerificationTracker, runParams.command, runResult.result, runResult.resolveReason);
+            }
+            await this.deliveryService.handleTerminalToolResult(this.thread.id, 'run_persistent_command', runParams, runResult);
+        }
+        return { status: 'ok' };
+    };
+    async _runReadOnlyToolBatch(opts) {
+        if (!opts.modelSelection) {
+            return this._runToolCall(opts.primaryToolCall.name, opts.primaryToolCall.id, undefined, {
+                preapproved: false,
+                unvalidatedToolParams: opts.primaryToolCall.rawParams,
+                readOnlyCallCounts: opts.readOnlyCallCounts,
+            });
+        }
+        let additional = [];
+        try {
+            this._setIdleStatus('Planning parallel reads', 'Checking whether additional read-only tools should run together');
+            additional = await discoverAdditionalReadTools({
+                llmMessageService: this.llmAdapter,
+                convertToLLMMessageService: this.messageConverter,
+                modelSelection: opts.modelSelection,
+                modelSelectionOptions: opts.modelSelectionOptions,
+                overridesOfModel: opts.overridesOfModel,
+                chatMode: opts.chatMode,
+                primaryToolCall: opts.primaryToolCall,
+                recentMessages: opts.chatMessages,
+                excludeKeys: new Set([toolCallDedupKey(opts.primaryToolCall.name, opts.primaryToolCall.rawParams)]),
+            });
+        }
+        catch {
+            additional = [];
+        }
+        const batch = buildReadToolBatch(opts.primaryToolCall, additional);
+        const useBatchInsert = batch.length > 1;
+        const results = await Promise.all(batch.map((toolCall) => this._runToolCall(toolCall.name, toolCall.id, undefined, {
+            preapproved: false,
+            unvalidatedToolParams: toolCall.rawParams,
+            batchInsert: useBatchInsert,
+            readOnlyCallCounts: opts.readOnlyCallCounts,
+        })));
+        if (results.some((r) => r.interrupted)) {
+            return { interrupted: true };
+        }
+        if (results.some((r) => r.awaitingUserApproval)) {
+            return { awaitingUserApproval: true };
+        }
+        if (results.some((r) => r.status === 'error' || r.status === 'invalid_params')) {
+            return { status: 'error' };
+        }
+        return { status: 'ok' };
+    }
+    async _runChatAgent(opts) {
+        const { modelSelection, modelSelectionOptions } = this._currentModelSelectionProps();
+        const { chatMode } = this.settings.globalSettings;
+        const { overridesOfModel } = this.settings;
+        const agentLoopLimits = getAgentLoopLimits(this.settings.globalSettings);
+        this.isRunningAgent = true;
+        this.interruptedWhenIdle = false;
+        this.filesChangedThisRun = new Set();
+        let nMessagesSent = 0;
+        let shouldSendAnotherMessage = true;
+        let isRunningWhenEnd;
+        const runTokenTotals = emptyAgentRunTokenTotals();
+        const fileEditCounts = new Map();
+        const readOnlyCallCounts = createReadOnlyCallCounts();
+        const sandboxVerificationTracker = createSandboxVerificationTracker();
+        const editCompletionTracker = createEditCompletionTracker();
+        let sandboxVerificationHint = '';
+        let editCompletionHint = '';
+        let lastLlmOutputTokens;
+        let consecutiveToolFails = 0;
+        let repoProfile = null;
+        if (this.riafService && this.toolsService.workspaceRoots[0]) {
+            try {
+                repoProfile = await this.riafService.getProfile(this.toolsService.workspaceRoots[0]);
+            }
+            catch {
+                repoProfile = null;
+            }
+        }
+        try {
+            if (!modelSelection) {
+                this._showError('No chat model is configured. Open Settings → Models to select a chat model.');
+                this._finishRun(null);
+                return;
+            }
+            if (opts.callThisToolFirst) {
+                const { interrupted } = await this._runToolCall(opts.callThisToolFirst.name, opts.callThisToolFirst.id, opts.callThisToolFirst.mcpServerName, {
+                    preapproved: true,
+                    unvalidatedToolParams: opts.callThisToolFirst.rawParams,
+                    validatedParams: opts.callThisToolFirst.params,
+                    fileEditCounts,
+                    readOnlyCallCounts,
+                    sandboxVerificationTracker,
+                    editCompletionTracker,
+                });
+                if (interrupted) {
+                    this._finishRun(null);
+                    return;
+                }
+            }
+            this._setIdleStatus('Starting agent', `${chatMode} mode`);
+            if (chatMode === 'agent' &&
+                modelSelection &&
+                (shouldGenerateAgentPlan(this.settings.globalSettings) || this.forceAgentPlanNextRun)) {
+                this._setIdleStatus('Generating plan', 'Asking the model to outline next steps');
+                const chatMessages = this.thread.messages;
+                const plan = await generateAgentPlan({
+                    llmMessageService: this.llmAdapter,
+                    convertToLLMMessageService: this.messageConverter,
+                    modelSelection,
+                    modelSelectionOptions,
+                    overridesOfModel,
+                    chatMode,
+                    chatMessages,
+                    threadId: this.id,
+                    usageMeteringService: this.usageMetering,
+                });
+                if (plan) {
+                    this._appendMessage(plan);
+                }
+            }
+            let precomputedRunContext;
+            if (modelSelection) {
+                this._setIdleStatus('Building workspace context', 'Loading directory tree, rules, and memory');
+                precomputedRunContext = await this.messageConverter.buildRunContext({ chatMode, modelSelection });
+            }
+            while (shouldSendAnotherMessage) {
+                if (this.isCancelled) {
+                    this._finishRun(null);
+                    return;
+                }
+                shouldSendAnotherMessage = false;
+                isRunningWhenEnd = undefined;
+                nMessagesSent += 1;
+                if (nMessagesSent > agentLoopLimits.maxAgentIterations) {
+                    this._appendMessage({
+                        role: 'assistant',
+                        displayContent: `Stopped after ${agentLoopLimits.maxAgentIterations} agent steps. Ask me to continue if you need more work done.`,
+                        reasoning: '',
+                        anthropicReasoning: null,
+                    });
+                    break;
+                }
+                this._setIdleStatus('Preparing model call', nMessagesSent > 1
+                    ? `Agent turn ${nMessagesSent} · assembling conversation history`
+                    : 'Assembling conversation history');
+                const chatMessages = this.thread.messages;
+                const globalSettings = this.settings.globalSettings;
+                const agentTailHints = buildAgentTailHints({
+                    repeatEditHint: buildRepeatEditHint(fileEditCounts),
+                    repeatReadHint: buildRepeatReadHint(readOnlyCallCounts),
+                    repeatFileReadHint: buildRepeatFileReadHint(readOnlyCallCounts.fileReads),
+                    largeFileEditHint: chatMode === 'agent' ? buildLargeFileEditHint(readOnlyCallCounts.fileReads) : '',
+                    explorationBudgetHint: buildExplorationBudgetHint(readOnlyCallCounts, agentLoopLimits.maxReadOnlyCalls, globalSettings),
+                    sandboxVerificationHint,
+                    editCompletionHint,
+                });
+                sandboxVerificationHint = '';
+                editCompletionHint = '';
+                let messages = [];
+                let separateSystemMessage;
+                let volatileSystemMessage;
+                let contextWasTrimmed = false;
+                const prepareMessagesForTurn = async (forceAggressiveTrim) => {
+                    const prepared = await this.messageConverter.prepareLLMChatMessages({
+                        chatMessages: this.thread.messages,
+                        modelSelection,
+                        chatMode,
+                        precomputedRunContext,
+                        agentTailHints,
+                        forceAggressiveTrim: forceAggressiveTrim || (chatMode === 'agent' && nMessagesSent > 2),
+                    });
+                    messages = prepared.messages;
+                    separateSystemMessage = prepared.separateSystemMessage;
+                    volatileSystemMessage = prepared.volatileSystemMessage;
+                    contextWasTrimmed = prepared.contextWasTrimmed;
+                    this.contextWasTrimmed = contextWasTrimmed;
+                };
+                await prepareMessagesForTurn();
+                if (modelSelection) {
+                    const cooldownMs = getProviderRateLimitCooldownMs(modelSelection.providerName, modelSelection.modelName);
+                    if (cooldownMs > 0) {
+                        this._showError(formatRateLimitCooldownMessage(cooldownMs));
+                        break;
+                    }
+                }
+                if (this.interruptedWhenIdle || this.isCancelled) {
+                    this._finishRun(null);
+                    return;
+                }
+                const budgetUSD = this.usageMetering.getBudgetLimitUSD();
+                if (budgetUSD !== null) {
+                    const spent = this.usageMetering.getSession().totalCostUSD;
+                    if (spent >= budgetUSD) {
+                        this._showError(`Budget of $${budgetUSD.toFixed(2)} reached ($${spent.toFixed(4)} spent). Reset in Settings → Usage.`);
+                        break;
+                    }
+                }
+                let shouldRetryLLM = true;
+                let nAttempts = 0;
+                while (shouldRetryLLM) {
+                    if (this.isCancelled) {
+                        this._finishRun(null);
+                        return;
+                    }
+                    shouldRetryLLM = false;
+                    nAttempts += 1;
+                    let resolveMessage;
+                    const messageIsDonePromise = new Promise((res) => {
+                        resolveMessage = res;
+                    });
+                    let stallTimer;
+                    let messageResolved = false;
+                    let editStreamStarted = false;
+                    const resolveMessageOnce = (res) => {
+                        if (messageResolved) {
+                            return;
+                        }
+                        messageResolved = true;
+                        if (stallTimer) {
+                            clearTimeout(stallTimer);
+                        }
+                        resolveMessage(res);
+                    };
+                    const resetStallTimer = () => {
+                        if (stallTimer) {
+                            clearTimeout(stallTimer);
+                        }
+                        const stallTimeoutMs = getLlmStreamStallTimeoutMs(agentLoopLimits.llmStreamStallTimeoutMs, editStreamStarted);
+                        stallTimer = setTimeout(() => {
+                            resolveMessageOnce({
+                                type: 'llmError',
+                                error: {
+                                    message: editStreamStarted
+                                        ? 'Edit generation stalled — no tokens received for an extended period. Retrying…'
+                                        : 'Model stream stalled — no tokens received for 60 seconds.',
+                                    fullError: null,
+                                },
+                            });
+                            if (llmCancelToken) {
+                                this.llmAdapter.abort(llmCancelToken);
+                            }
+                        }, stallTimeoutMs);
+                    };
+                    this._setIdleStatus('Waiting for model response', contextWasTrimmed ? 'Sending trimmed context' : `${chatMode} mode · request in flight`);
+                    let llmCancelToken = null;
+                    let lastEditStreamSignature = '';
+                    llmCancelToken = this.llmAdapter.sendLLMMessage({
+                        messagesType: 'chatMessages',
+                        chatMode,
+                        messages,
+                        modelSelection,
+                        modelSelectionOptions,
+                        overridesOfModel,
+                        logging: {
+                            loggingName: `Chat - ${chatMode}`,
+                            loggingExtras: { threadId: this.id, nMessagesSent, chatMode },
+                        },
+                        separateSystemMessage,
+                        volatileSystemMessage,
+                        threadId: this.id,
+                        onText: ({ fullText, fullReasoning, toolCall }) => {
+                            resetStallTimer();
+                            if (shouldTraceEditToolCall(toolCall)) {
+                                const signature = `${toolCall.name}|${toolCall.isDone}|${toolCall.doneParams.join(',')}|${Object.keys(toolCall.rawParams).join(',')}`;
+                                if (signature !== lastEditStreamSignature) {
+                                    const stage = editStreamStarted ? 'stream_progress' : 'stream_start';
+                                    editStreamStarted = true;
+                                    lastEditStreamSignature = signature;
+                                    logEditDiagnostic(stage, { turn: nMessagesSent, ...summarizeEditToolCall(toolCall) });
+                                }
+                            }
+                            this.llmStreamInfo = {
+                                displayContentSoFar: fullText,
+                                reasoningSoFar: fullReasoning,
+                                toolCallSoFar: toolCall ?? null,
+                            };
+                            if (llmCancelToken) {
+                                this._setStreamStateLlm(llmCancelToken);
+                            }
+                        },
+                        onFinalMessage: async ({ fullText, fullReasoning, toolCall, anthropicReasoning, usage }) => {
+                            if (toolCall && isEditToolName(toolCall.name)) {
+                                logEditDiagnostic('llm_final', {
+                                    turn: nMessagesSent,
+                                    textLen: fullText.length,
+                                    outputTokens: usage?.outputTokens,
+                                    ...summarizeEditToolCall(toolCall),
+                                });
+                            }
+                            else if (lastEditStreamSignature) {
+                                warnEditDiagnostic('llm_final', {
+                                    turn: nMessagesSent,
+                                    textLen: fullText.length,
+                                    outputTokens: usage?.outputTokens,
+                                    hadStreamedEdit: true,
+                                    hasToolCall: false,
+                                    lastStreamSignature: lastEditStreamSignature,
+                                });
+                            }
+                            addUsageToRunTotals(runTokenTotals, usage);
+                            lastLlmOutputTokens = usage?.outputTokens;
+                            if (usage && modelSelection) {
+                                this.usageMetering.recordTurn({
+                                    usage,
+                                    providerName: modelSelection.providerName,
+                                    modelName: modelSelection.modelName,
+                                    threadId: this.id,
+                                });
+                            }
+                            resolveMessageOnce({
+                                type: 'llmDone',
+                                toolCall,
+                                info: { fullText, fullReasoning, anthropicReasoning },
+                            });
+                        },
+                        onError: async (error) => {
+                            if (editStreamStarted) {
+                                errorEditDiagnostic('llm_final', {
+                                    turn: nMessagesSent,
+                                    phase: 'error',
+                                    error: error.message,
+                                    hadStreamedEdit: true,
+                                });
+                            }
+                            resolveMessageOnce({ type: 'llmError', error });
+                        },
+                        onAbort: () => {
+                            if (editStreamStarted) {
+                                warnEditDiagnostic('llm_final', {
+                                    turn: nMessagesSent,
+                                    phase: 'aborted',
+                                    hadStreamedEdit: true,
+                                });
+                            }
+                            resolveMessageOnce({ type: 'llmAborted' });
+                        },
+                    });
+                    if (!llmCancelToken) {
+                        this._showError('There was an unexpected error when sending your chat message.');
+                        break;
+                    }
+                    this.llmStreamInfo = {
+                        displayContentSoFar: '',
+                        reasoningSoFar: '',
+                        toolCallSoFar: null,
+                    };
+                    this._setStreamStateLlm(llmCancelToken);
+                    resetStallTimer();
+                    const llmRes = await messageIsDonePromise;
+                    if (this.streamPhase !== 'llm' && this.streamPhase !== 'idle') {
+                        return;
+                    }
+                    if (llmRes.type === 'llmAborted') {
+                        this._finishRun(null);
+                        return;
+                    }
+                    if (llmRes.type === 'llmError') {
+                        const { error } = llmRes;
+                        if (editStreamStarted && error && isStreamStallLLMError(error)) {
+                            const toolCallSoFar = this.llmStreamInfo?.toolCallSoFar;
+                            if (toolCallSoFar && isEditToolName(toolCallSoFar.name)) {
+                                markInterruptedEditTool(editCompletionTracker);
+                            }
+                        }
+                        if (error && isRateLimitLLMError(error) && modelSelection) {
+                            recordProviderRateLimitHit(modelSelection.providerName, error, modelSelection.modelName);
+                        }
+                        const maxRetries = error ? getMaxLLMRetryAttempts(error) : CHAT_RETRIES;
+                        if (nAttempts < maxRetries) {
+                            shouldRetryLLM = true;
+                            if (error && shouldForceAggressiveTrimOnRetry(error)) {
+                                await prepareMessagesForTurn(true);
+                            }
+                            const retryDelayMs = error ? getLLMRetryDelayMs(error, nAttempts, RETRY_DELAY) : RETRY_DELAY;
+                            const retryReason = error && isRateLimitLLMError(error)
+                                ? `Rate limit — waiting ${Math.ceil(retryDelayMs / 1000)}s (context trimmed)`
+                                : `Attempt ${nAttempts + 1} of ${maxRetries} after a transient error`;
+                            this._setIdleStatus('Retrying model request', retryReason);
+                            await timeout(retryDelayMs);
+                            if (this.interruptedWhenIdle || this.isCancelled) {
+                                this._finishRun(null);
+                                return;
+                            }
+                            continue;
+                        }
+                        if (editStreamStarted &&
+                            error &&
+                            isStreamStallLLMError(error) &&
+                            editCompletionTracker.nudgeCount < MAX_EDIT_COMPLETION_NUDGES) {
+                            const toolCallSoFar = this.llmStreamInfo?.toolCallSoFar;
+                            if (toolCallSoFar && isEditToolName(toolCallSoFar.name)) {
+                                this._appendMessage({
+                                    role: 'interrupted_streaming_tool',
+                                    name: toolCallSoFar.name,
+                                    mcpServerName: undefined,
+                                });
+                            }
+                            editCompletionTracker.nudgeCount += 1;
+                            editCompletionTracker.interruptedEditTool = true;
+                            editCompletionHint = buildEditCompletionHint({ interruptedEditTool: true });
+                            shouldSendAnotherMessage = true;
+                            warnEditDiagnostic('completion_nudge', { turn: nMessagesSent, reason: 'stream_stall_exhausted' });
+                            break;
+                        }
+                        const { displayContentSoFar, reasoningSoFar, toolCallSoFar } = this.llmStreamInfo ?? {
+                            displayContentSoFar: '',
+                            reasoningSoFar: '',
+                            toolCallSoFar: null,
+                        };
+                        this._appendMessage({
+                            role: 'assistant',
+                            displayContent: displayContentSoFar,
+                            reasoning: reasoningSoFar,
+                            anthropicReasoning: null,
+                        });
+                        if (toolCallSoFar) {
+                            this._appendMessage({
+                                role: 'interrupted_streaming_tool',
+                                name: toolCallSoFar.name,
+                                mcpServerName: undefined,
+                            });
+                        }
+                        const userMessage = error && isRateLimitLLMError(error)
+                            ? `${error.message}\n\n${formatRateLimitCooldownMessage(getProviderRateLimitCooldownMs(modelSelection?.providerName ?? '', modelSelection?.modelName))}`
+                            : error?.message;
+                        this._showError(userMessage ?? 'Model request failed.');
+                        this._finishRun(null);
+                        return;
+                    }
+                    const { toolCall, info } = llmRes;
+                    if (modelSelection) {
+                        clearProviderRateLimitCooldown(modelSelection.providerName, modelSelection.modelName);
+                    }
+                    this._appendMessage({
+                        role: 'assistant',
+                        displayContent: info.fullText,
+                        reasoning: info.fullReasoning,
+                        anthropicReasoning: info.anthropicReasoning,
+                    });
+                    this._setIdleStatus('Processing model response', toolCall ? 'Preparing tool call' : 'Finishing turn');
+                    if (!toolCall) {
+                        const toolCallSoFar = this.llmStreamInfo?.toolCallSoFar;
+                        if (toolCallSoFar && isEditToolName(toolCallSoFar.name)) {
+                            warnEditDiagnostic('stream_interrupted', {
+                                turn: nMessagesSent,
+                                ...summarizeEditToolCall(toolCallSoFar),
+                            });
+                            this._appendMessage({
+                                role: 'interrupted_streaming_tool',
+                                name: toolCallSoFar.name,
+                                mcpServerName: undefined,
+                            });
+                            markInterruptedEditTool(editCompletionTracker);
+                        }
+                    }
+                    if (toolCall) {
+                        let toolResult;
+                        if (isReadOnlyBatchTool(toolCall.name) &&
+                            shouldUseParallelReadBatching(this.settings.globalSettings)) {
+                            toolResult = await this._runReadOnlyToolBatch({
+                                primaryToolCall: toolCall,
+                                chatMode,
+                                modelSelection,
+                                modelSelectionOptions,
+                                overridesOfModel,
+                                chatMessages,
+                                readOnlyCallCounts,
+                            });
+                        }
+                        else {
+                            toolResult = await this._runToolCall(toolCall.name, toolCall.id, undefined, {
+                                preapproved: false,
+                                unvalidatedToolParams: toolCall.rawParams,
+                                fileEditCounts,
+                                readOnlyCallCounts,
+                                sandboxVerificationTracker,
+                                editCompletionTracker,
+                            });
+                        }
+                        if (toolResult.interrupted) {
+                            this._finishRun(null);
+                            return;
+                        }
+                        if (toolResult.awaitingUserApproval) {
+                            isRunningWhenEnd = 'awaiting_user';
+                        }
+                        else if (toolResult.status === 'error' || toolResult.status === 'invalid_params') {
+                            if (toolResult.status === 'invalid_params' && isEditToolName(toolCall.name)) {
+                                const lastToolMsg = this.thread.messages.filter((m) => m.role === 'tool').at(-1);
+                                const validateError = lastToolMsg?.role === 'tool' && lastToolMsg.type === 'invalid_params'
+                                    ? lastToolMsg.content
+                                    : '';
+                                if (isMissingEditContentError(toolCall.name, validateError) ||
+                                    isLikelyOutputTruncated(lastLlmOutputTokens, AGENT_ANTHROPIC_OUTPUT_TOKENS) ||
+                                    isLikelyOutputTruncated(lastLlmOutputTokens, 8192)) {
+                                    markTruncatedEditTool(editCompletionTracker);
+                                    editCompletionHint = buildEditCompletionHint({
+                                        interruptedEditTool: false,
+                                        truncatedEditTool: true,
+                                    });
+                                    warnEditDiagnostic('completion_nudge', {
+                                        turn: nMessagesSent,
+                                        reason: 'truncated_edit_params',
+                                        outputTokens: lastLlmOutputTokens,
+                                    });
+                                }
+                            }
+                            consecutiveToolFails += 1;
+                            if (consecutiveToolFails >= agentLoopLimits.maxConsecutiveToolFails) {
+                                this._appendMessage({
+                                    role: 'assistant',
+                                    displayContent: `Stopped after ${agentLoopLimits.maxConsecutiveToolFails} consecutive tool failures. Review the errors above and try again.`,
+                                    reasoning: '',
+                                    anthropicReasoning: null,
+                                });
+                                break;
+                            }
+                            shouldSendAnotherMessage = true;
+                        }
+                        else {
+                            consecutiveToolFails = 0;
+                            shouldSendAnotherMessage = true;
+                        }
+                        this._setIdleStatus('Continuing agent', 'Tools finished · preparing next model call');
+                    }
+                    else {
+                        const lastUserMessage = [...chatMessages].reverse().find((m) => m.role === 'user');
+                        const userMessageText = lastUserMessage?.role === 'user' ? lastUserMessage.content : '';
+                        const inRateLimitCooldown = modelSelection &&
+                            getProviderRateLimitCooldownMs(modelSelection.providerName, modelSelection.modelName) > 0;
+                        if (!inRateLimitCooldown &&
+                            needsEditCompletion({
+                                tracker: editCompletionTracker,
+                                fileEditCounts,
+                                readOnlyCallCount: readOnlyCallCounts.total,
+                                userMessage: userMessageText,
+                                chatMode,
+                            })) {
+                            const interrupted = editCompletionTracker.interruptedEditTool;
+                            const truncated = editCompletionTracker.truncatedEditTool;
+                            editCompletionTracker.nudgeCount += 1;
+                            editCompletionTracker.interruptedEditTool = false;
+                            editCompletionTracker.truncatedEditTool = false;
+                            editCompletionHint = buildEditCompletionHint({
+                                interruptedEditTool: interrupted,
+                                truncatedEditTool: truncated,
+                            });
+                            shouldSendAnotherMessage = true;
+                            logEditDiagnostic('completion_nudge', {
+                                turn: nMessagesSent,
+                                nudgeCount: editCompletionTracker.nudgeCount,
+                                interruptedEditTool: interrupted,
+                                readOnlyCalls: readOnlyCallCounts.total,
+                            });
+                            this._setIdleStatus('Edit required', interrupted
+                                ? 'Previous edit was interrupted — retrying'
+                                : 'Exploration done — file edit still required');
+                        }
+                        else if (chatMode === 'agent' &&
+                            needsSandboxVerification(sandboxVerificationTracker, fileEditCounts, repoProfile) &&
+                            sandboxVerificationTracker.nudgeCount < MAX_SANDBOX_VERIFICATION_NUDGES &&
+                            !inRateLimitCooldown) {
+                            sandboxVerificationTracker.nudgeCount += 1;
+                            sandboxVerificationHint = buildSandboxVerificationHint(repoProfile);
+                            shouldSendAnotherMessage = true;
+                            this._setIdleStatus('Sandbox verification required', 'Code changes need build/test/preview in terminal sandbox');
+                        }
+                    }
+                }
+            }
+            if (!isRunningWhenEnd) {
+                this._completeRemainingPlanItems();
+                await this._finalizeDeliveryAtEndOfRun();
+                await this._addUserCheckpoint();
+            }
+            this._finishRun(isRunningWhenEnd ?? null);
+        }
+        finally {
+            if (runTokenTotals.turns > 0) {
+                console.info(formatAgentRunTokenSummary(runTokenTotals));
+            }
+        }
+    }
+}
+//# sourceMappingURL=agent-loop.js.map

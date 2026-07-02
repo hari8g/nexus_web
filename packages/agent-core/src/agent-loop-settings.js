@@ -1,0 +1,21 @@
+import { getEffectiveMaxReadOnlyCalls } from './light-agent.js';
+import { DEFAULT_LLM_STREAM_STALL_TIMEOUT_MS, DEFAULT_MAX_AGENT_ITERATIONS, DEFAULT_MAX_CONSECUTIVE_TOOL_FAILS, DEFAULT_MAX_READONLY_CALLS, } from './agent-loop-limits.js';
+const clamp = (value, min, max) => {
+    if (!Number.isFinite(value)) {
+        return min;
+    }
+    return Math.min(max, Math.max(min, Math.round(value)));
+};
+export const getAgentLoopLimits = (settings) => ({
+    maxAgentIterations: clamp(settings.maxAgentIterations, 1, 100),
+    maxReadOnlyCalls: clamp(getEffectiveMaxReadOnlyCalls(settings), 1, 50),
+    maxConsecutiveToolFails: clamp(settings.maxConsecutiveToolFails, 1, 10),
+    llmStreamStallTimeoutMs: clamp(settings.llmStreamStallTimeoutMs, 10_000, 300_000),
+});
+export const agentLoopLimitDefaults = {
+    maxAgentIterations: DEFAULT_MAX_AGENT_ITERATIONS,
+    maxReadOnlyCalls: DEFAULT_MAX_READONLY_CALLS,
+    maxConsecutiveToolFails: DEFAULT_MAX_CONSECUTIVE_TOOL_FAILS,
+    llmStreamStallTimeoutMs: DEFAULT_LLM_STREAM_STALL_TIMEOUT_MS,
+};
+//# sourceMappingURL=agent-loop-settings.js.map
