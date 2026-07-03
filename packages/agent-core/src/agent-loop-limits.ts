@@ -7,8 +7,11 @@ export const DEFAULT_MAX_READONLY_CALLS = 12;
 /** Default consecutive tool failures before stopping the agent loop. */
 export const DEFAULT_MAX_CONSECUTIVE_TOOL_FAILS = 3;
 
-/** Default silence window before aborting a stalled LLM stream. */
+/** Default silence window before aborting a stalled LLM stream (between tokens). */
 export const DEFAULT_LLM_STREAM_STALL_TIMEOUT_MS = 60_000;
+
+/** Allow extra time for the first model bytes on large agent contexts. */
+export const DEFAULT_LLM_STREAM_TTFT_TIMEOUT_MS = 120_000;
 
 /** Large rewrite_file / edit_file tool JSON can take several minutes to stream. */
 export const EDIT_LLM_STREAM_STALL_TIMEOUT_MS = 300_000;
@@ -19,3 +22,6 @@ export const getLlmStreamStallTimeoutMs = (
 ): number => editToolStreaming
 	? Math.max(baseTimeoutMs, EDIT_LLM_STREAM_STALL_TIMEOUT_MS)
 	: baseTimeoutMs;
+
+export const getLlmStreamTtftTimeoutMs = (baseTimeoutMs: number): number =>
+	Math.max(baseTimeoutMs, DEFAULT_LLM_STREAM_TTFT_TIMEOUT_MS);

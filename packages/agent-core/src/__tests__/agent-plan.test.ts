@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage } from '@nexus/shared-types';
 import {
+  buildPlanExecutionHint,
   completeRemainingPlanItems,
   generateAgentPlan,
   markPlanItemDoneForTool,
@@ -67,6 +68,20 @@ describe('agentPlan', () => {
     expect(afterEdit.items[3]?.status).toBe('pending');
   });
 
+  it('buildPlanExecutionHint includes pending and completed steps', () => {
+    const hint = buildPlanExecutionHint({
+      role: 'plan',
+      items: [
+        { text: 'Read attachment', status: 'done' },
+        { text: 'Write summary', status: 'pending' },
+      ],
+    });
+    expect(hint).toContain('execution_plan');
+    expect(hint).toContain('Read attachment');
+    expect(hint).toContain('Write summary');
+    expect(hint).toContain('do not ask the user to re-upload');
+  });
+
   it('completeRemainingPlanItems marks all pending steps done', () => {
     const plan = {
       role: 'plan' as const,
@@ -95,8 +110,7 @@ describe('agentPlan', () => {
         role: 'user',
         displayContent: 'fix the tests',
         content: 'fix the tests',
-        selections: null,
-        state: { stagingSelections: [], isBeingEdited: false },
+        stagingSelections: null,
       },
     ];
 
@@ -111,8 +125,10 @@ describe('agentPlan', () => {
           });
           return 'plan-req-1';
         },
+        abort: () => {},
       },
       convertToLLMMessageService: {
+        buildUserTaskSummary: async () => 'fix the tests',
         prepareLLMSimpleMessages: () => ({
           messages: [{ role: 'user', content: 'task' }],
           separateSystemMessage: 'plan system',

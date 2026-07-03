@@ -1,8 +1,10 @@
 import type { AgentInstanceState } from '@nexus/shared-types';
+import { resolvePendingApproval } from './pending-approval-utils';
 
 export type AgentStatus = 'working' | 'done' | 'waiting' | 'error' | 'idle';
 
 export function isAgentRunning(entry: AgentInstanceState): boolean {
+  if (resolvePendingApproval(entry)) return true;
   if (entry.streamState.type !== 'idle') return true;
   if (entry.idleStatus !== null) return true;
   if (entry.pendingApproval !== null) return true;
@@ -13,7 +15,7 @@ export function getAgentStatus(entry: AgentInstanceState): AgentStatus {
   if (entry.pendingApproval || entry.streamState.type === 'awaiting_user') {
     return 'waiting';
   }
-  if (entry.streamState.type === 'llm' || entry.streamState.type === 'tool') {
+  if (entry.streamState.type === 'planning' || entry.streamState.type === 'llm' || entry.streamState.type === 'tool') {
     return 'working';
   }
   if (entry.idleStatus !== null) {

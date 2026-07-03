@@ -23,10 +23,16 @@ import {
   type SimpleLLMMessage,
 } from './convert-to-llm.js';
 import { trimChatMessagesForContextWindow, getAgentEffectiveContextWindow } from './context-window-trim.js';
+import {
+  extractRecentConversationContext,
+  isFileExportRequest,
+  referencesPriorContext,
+} from './conversation-context.js';
 import { compactStaleToolResults } from './tool-result-compaction.js';
 import { appendAgentTailHintsToMessages } from './anthropic-conversation.js';
 
 export type MessageConverter = {
+  buildUserTaskSummary(chatMessages: ChatMessage[]): Promise<string>;
   buildRunContext(opts: {
     chatMode: ChatMode;
     modelSelection: ModelSelection | null;
@@ -61,7 +67,7 @@ export type MessageConverterDeps = {
   openedPaths?: string[];
   activeFilePath?: string | null;
   persistentTerminalIds?: string[];
-  mcpTools?: unknown[];
+  getMcpTools?: () => import('@nexus/shared-types').InternalToolInfo[];
 };
 
 const chatMessagesToSimpleMessages = async (
@@ -70,7 +76,7 @@ const chatMessagesToSimpleMessages = async (
 ): Promise<SimpleLLMMessage[]> => {
   const simple: SimpleLLMMessage[] = [];
   for (const m of chatMessages) {
-    if (m.role === 'checkpoint' || m.role === 'interrupted_streaming_tool' || m.role === 'plan') {
+    if (m.role === 'checkpoint' || m.role === 'interrupted_streaming_tool' || m.role === 'plan' || m.role === 'mode_escalation_request') {
       continue;
     }
     if (m.role === 'assistant') {
@@ -96,9 +102,41 @@ const chatMessagesToSimpleMessages = async (
   return simple;
 };
 
+const PLAN_USER_TASK_MAX_CHARS = 24_000;
+
 export const createMessageConverter = (deps: MessageConverterDeps): MessageConverter => {
   const getGlobalAIInstructions = (): string =>
     deps.getSettings().globalSettings.aiInstructions?.trim() ?? '';
+
+  const buildUserTaskSummary: MessageConverter['buildUserTaskSummary'] = async (chatMessages) => {
+    for (let i = chatMessages.length - 1; i >= 0; i--) {
+      const m = chatMessages[i];
+      if (m.role !== 'user') continue;
+      const text = m.displayContent?.trim() || m.content?.trim() || '';
+      const content =
+        m.stagingSelections && m.stagingSelections.length > 0
+          ? await chat_userMessageContent(text, m.stagingSelections, {
+              directoryStrService: deps.directoryStrService,
+            })
+          : text;
+      if (!content.trim()) continue;
+
+      const needsContext =
+        referencesPriorContext(content) || isFileExportRequest(content);
+      if (needsContext) {
+        const context = extractRecentConversationContext(chatMessages, i);
+        if (context.trim()) {
+          return `${content}\n\nConversation context (use for "this/that/it" and file content):\n${context}`.slice(
+            0,
+            PLAN_USER_TASK_MAX_CHARS,
+          );
+        }
+      }
+
+      return content.slice(0, PLAN_USER_TASK_MAX_CHARS);
+    }
+    return '(No user message found)';
+  };
 
   const buildRunContext: MessageConverter['buildRunContext'] = async ({ chatMode, modelSelection }) => {
     if (modelSelection === null) {
@@ -135,7 +173,7 @@ export const createMessageConverter = (deps: MessageConverterDeps): MessageConve
     const stableBlock = chat_systemMessage_stable({
       workspaceFolders: workspaceRoots,
       chatMode,
-      mcpTools: deps.mcpTools as Parameters<typeof chat_systemMessage_stable>[0]['mcpTools'],
+      mcpTools: deps.getMcpTools?.(),
       includeXMLToolDefinitions,
       repoProfile,
       workspaceRules,
@@ -297,7 +335,13 @@ ${messages.prefix}`;
     return { prefix, suffix: messages.suffix, stopTokens: messages.stopTokens };
   };
 
-  return { buildRunContext, prepareLLMSimpleMessages, prepareLLMChatMessages, prepareFIMMessage };
+  return {
+    buildUserTaskSummary,
+    buildRunContext,
+    prepareLLMSimpleMessages,
+    prepareLLMChatMessages,
+    prepareFIMMessage,
+  };
 };
 
 export type { LLMGateway };

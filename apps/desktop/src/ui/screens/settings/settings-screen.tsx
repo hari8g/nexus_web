@@ -1,10 +1,11 @@
 import { ArrowLeft } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { MeetingPanel } from '../meeting/meeting-panel';
 import { AgentSection } from './agent-section';
 import { AboutSection } from './about-section';
 import { AppearanceSection } from './appearance-section';
 import { MCPSection } from './mcp-section';
+import { NetworkSection } from './network-section';
 import { ModelsSection } from './models-section';
 import { NexusDeskSettingsSection } from './nexusdesk-settings-section';
 import { RulesEditor } from './rules-editor';
@@ -15,6 +16,7 @@ const SECTIONS = [
   { id: 'models', label: 'Models & Providers' },
   { id: 'agent', label: 'Agent Behavior' },
   { id: 'mcp', label: 'MCP Servers' },
+  { id: 'network', label: 'Network' },
   { id: 'rules', label: 'Rules & Memory' },
   { id: 'meeting-minutes', label: 'Meeting Minutes' },
   { id: 'nexusdesk', label: 'NexusDesk' },
@@ -32,6 +34,15 @@ export function SettingsScreen({
 }) {
   const [activeSection, setActiveSection] = useState<SectionId>('models');
   const [rulesEditorOpen, setRulesEditorOpen] = useState(false);
+
+  useEffect(() => {
+    const onOpenSection = (e: Event) => {
+      const section = (e as CustomEvent<{ section?: SectionId }>).detail?.section;
+      if (section) setActiveSection(section);
+    };
+    window.addEventListener('nexus:open-settings-section', onOpenSection);
+    return () => window.removeEventListener('nexus:open-settings-section', onOpenSection);
+  }, []);
 
   return (
     <div className="relative flex min-h-0 flex-1 overflow-hidden bg-bg-base">
@@ -74,6 +85,7 @@ export function SettingsScreen({
         {activeSection === 'models' && <ModelsSection />}
         {activeSection === 'agent' && <AgentSection />}
         {activeSection === 'mcp' && <MCPSection />}
+        {activeSection === 'network' && <NetworkSection />}
         {activeSection === 'rules' && (
           <div className="space-y-3">
             <div className="mx-auto flex w-full max-w-2xl justify-end">

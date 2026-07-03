@@ -8,7 +8,7 @@ import {
 	FileReadRecord,
 	trackFileRead,
 } from './file-read-dedup.js';
-import type { GlobalSettings } from '@nexus/shared-types';
+import type { ChatMessage, GlobalSettings } from '@nexus/shared-types';
 
 export const REPEAT_READ_THRESHOLD = 2;
 
@@ -73,6 +73,28 @@ You have made ${counts.total} read/search calls this run. Stop exploring — use
 </agent_hints>`;
 };
 
+/** Inject the latest user message so the model prioritizes the current ask over prior context. */
+export const buildUserIntentHint = (messages: ChatMessage[]): string => {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const m = messages[i];
+		if (m.role !== 'user') continue;
+		const text = (m.displayContent?.trim() || m.content?.trim()) ?? '';
+		if (!text) continue;
+		return `\n\n<user_intent priority="highest">
+The user's latest request — follow this exactly:
+${text.slice(0, 2000)}
+
+Rules:
+- Deliver the exact file type, extension, and location they asked for (e.g. .doc, .md, same folder).
+- Do not edit, rewrite, or "update" unrelated files from earlier turns unless they explicitly ask.
+- If they asked to copy content into a new file, use create_file_or_folder then write to that path.
+- When they say "this/that/it", use the assistant's prior reply in the thread as the content source.
+- NEVER create a Python/Node script just to generate a document — write the file directly with tools.
+</user_intent>`;
+	}
+	return '';
+};
+
 export const buildAgentTailHints = (opts: {
 	repeatEditHint: string;
 	repeatReadHint: string;
@@ -81,6 +103,18 @@ export const buildAgentTailHints = (opts: {
 	explorationBudgetHint: string;
 	sandboxVerificationHint?: string;
 	editCompletionHint?: string;
+	planExecutionHint?: string;
+	userIntentHint?: string;
 }): string => {
-	return (opts.repeatEditHint + opts.repeatReadHint + opts.repeatFileReadHint + (opts.largeFileEditHint ?? '') + opts.explorationBudgetHint + (opts.sandboxVerificationHint ?? '') + (opts.editCompletionHint ?? '')).trim();
+	return (
+		opts.repeatEditHint +
+		opts.repeatReadHint +
+		opts.repeatFileReadHint +
+		(opts.largeFileEditHint ?? '') +
+		opts.explorationBudgetHint +
+		(opts.sandboxVerificationHint ?? '') +
+		(opts.editCompletionHint ?? '') +
+		(opts.planExecutionHint ?? '') +
+		(opts.userIntentHint ?? '')
+	).trim();
 };

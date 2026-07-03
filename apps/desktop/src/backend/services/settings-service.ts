@@ -13,6 +13,12 @@ import {
   type NexusAppSettingsState,
 } from '@nexus/shared-types';
 import type { KartonService } from './karton-service.js';
+import { mergeNetworkSettings } from './network-settings-service.js';
+import {
+  decryptSettingsOfProvider,
+  encryptSettingsOfProviderForDisk,
+  migratePlaintextApiKeysOnDisk,
+} from './settings-secrets.js';
 
 export function toAgentCoreSettings(web: NexusAppSettingsState): NexusSettingsState {
   return {
@@ -135,6 +141,11 @@ export class SettingsService {
         ...parsed,
         ...(workspaceRules !== undefined ? { workspaceRules } : {}),
         settingsOfProvider: mergeSettingsOfProvider(parsed.settingsOfProvider),
+        network: mergeNetworkSettings(parsed.network),
+      };
+      initial = {
+        ...initial,
+        settingsOfProvider: decryptSettingsOfProvider(initial.settingsOfProvider),
       };
     } catch {
       // first run
@@ -142,9 +153,35 @@ export class SettingsService {
 
     const withModel = repairAppSettings(initial);
     const service = new SettingsService({ filePath, initial: withModel, kartonService });
-    if (JSON.stringify(withModel) !== JSON.stringify(initial)) {
-      await fs.writeFile(filePath, JSON.stringify(withModel, null, 2));
+
+    let rawOnDisk: string | null = null;
+    try {
+      rawOnDisk = await fs.readFile(filePath, 'utf-8');
+    } catch {
+      // first run — write encrypted settings below
     }
+
+    const encryptedDisk = {
+      ...withModel,
+      settingsOfProvider: encryptSettingsOfProviderForDisk(withModel.settingsOfProvider),
+    };
+    const encryptedJson = JSON.stringify(encryptedDisk, null, 2);
+
+    if (!rawOnDisk) {
+      await fs.writeFile(filePath, encryptedJson);
+      return service;
+    }
+
+    const parsedOnDisk = JSON.parse(rawOnDisk) as NexusAppSettingsState;
+    const migratedProviders = migratePlaintextApiKeysOnDisk(parsedOnDisk.settingsOfProvider);
+    const repairChanged = JSON.stringify(withModel) !== JSON.stringify(initial);
+    const migrationChanged =
+      JSON.stringify(migratedProviders) !== JSON.stringify(parsedOnDisk.settingsOfProvider);
+
+    if (repairChanged || migrationChanged) {
+      await fs.writeFile(filePath, encryptedJson);
+    }
+
     return service;
   }
 
@@ -165,13 +202,23 @@ export class SettingsService {
         settingsOfProvider,
       );
     }
+    if (partial.network) {
+      this.current.network = mergeNetworkSettings({
+        ...this.current.network,
+        ...partial.network,
+      });
+    }
 
     const preferredProvider = settingsOfProvider
       ? (Object.keys(settingsOfProvider)[0] as ProviderName | undefined)
       : undefined;
     this.current = repairAppSettings(this.current, preferredProvider);
 
-    await fs.writeFile(this.filePath, JSON.stringify(this.current, null, 2));
+    const forDisk = {
+      ...this.current,
+      settingsOfProvider: encryptSettingsOfProviderForDisk(this.current.settingsOfProvider),
+    };
+    await fs.writeFile(this.filePath, JSON.stringify(forDisk, null, 2));
     this.syncToKarton();
   }
 

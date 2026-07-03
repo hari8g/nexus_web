@@ -100,10 +100,16 @@ function needsElectronRebuild() {
 }
 
 function rebuildForElectron() {
+  const electronRebuildBin = join(desktopDir, 'node_modules', '.bin', 'electron-rebuild');
+  if (!existsSync(electronRebuildBin)) {
+    console.error('[nexusdesk] electron-rebuild not found. Run: pnpm install');
+    process.exit(1);
+  }
+
   console.log('[nexusdesk] Rebuilding native modules for Electron…');
   const result = spawnSync(
-    'pnpm',
-    ['exec', 'electron-rebuild', '-f', '-w', NATIVE_PACKAGES.join(',')],
+    electronRebuildBin,
+    ['-f', '-w', NATIVE_PACKAGES.join(',')],
     { cwd: desktopDir, env, stdio: 'inherit' },
   );
   if (result.status !== 0) {

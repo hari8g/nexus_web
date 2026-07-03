@@ -165,6 +165,7 @@ export class FileSystemService {
     if (isDirectory) {
       await fs.mkdir(entryPath, { recursive: true });
     } else {
+      await fs.mkdir(path.dirname(entryPath), { recursive: true });
       await fs.writeFile(entryPath, '', 'utf-8');
     }
   }

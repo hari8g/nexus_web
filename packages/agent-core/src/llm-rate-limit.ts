@@ -108,7 +108,11 @@ export const isContextOverflowLLMError = (error: LLMErrorLike): boolean => {
 };
 
 export const isStreamStallLLMError = (error: LLMErrorLike): boolean => {
-	return error.message.toLowerCase().includes('stream stalled');
+	const message = error.message.toLowerCase();
+	return message.includes('stream stalled')
+		|| message.includes('generation stalled')
+		|| message.includes('no tokens received')
+		|| message.includes('no response from the model');
 };
 
 export const isFatalLLMError = (error: LLMErrorLike): boolean => {
@@ -143,7 +147,7 @@ export const getMaxLLMRetryAttempts = (error: LLMErrorLike): number => {
 		return 2;
 	}
 	if (isStreamStallLLMError(error)) {
-		return 2;
+		return 3;
 	}
 	const serialized = getSerializedError(error.fullError);
 	if (serialized?.status && serialized.status >= 500) {

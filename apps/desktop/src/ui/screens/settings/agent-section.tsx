@@ -40,6 +40,18 @@ export function AgentSection() {
           value={settings.enableParallelReadBatching}
           onChange={(v) => update({ enableParallelReadBatching: v })}
         />
+        <SettingToggle
+          label="Auto-context injection"
+          description="Inject workspace memory, search hits, and rules before each user message"
+          value={settings.enableAutoContext !== false}
+          onChange={(v) => update({ enableAutoContext: v })}
+        />
+        <SettingToggle
+          label="Conversation compaction"
+          description="Summarize older turns when the thread exceeds ~60% of the model context window"
+          value={settings.enableConversationCompaction === true}
+          onChange={(v) => update({ enableConversationCompaction: v })}
+        />
       </SettingsCard>
 
       <SettingsGroup title="Loop limits">
@@ -87,6 +99,7 @@ export function AgentSection() {
           />
           <SettingToggle
             label="Auto-approve MCP tools"
+            description="Legacy override — approves all MCP tools regardless of per-server trust"
             value={settings.autoApproveMCP}
             onChange={(v) => update({ autoApproveMCP: v })}
           />

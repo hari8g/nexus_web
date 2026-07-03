@@ -36,3 +36,23 @@ export {
   workspaceNeedsInstall,
 } from './preview-bootstrap.js';
 export { generateAgentPlan } from './agent-plan.js';
+export { buildAutoContext } from './context-injection.js';
+export type { AutoContextResult, BuildAutoContextDeps } from './context-injection.js';
+export {
+  buildCompactionPrompt,
+  buildCompactedAssistantMessage,
+  earliestCheckpointIndex,
+  estimateThreadTokens,
+  selectCompactionRange,
+  shouldCompactThread,
+} from './thread-compaction.js';
+export type { CompactionRange } from './thread-compaction.js';
+export {
+  extractExportContent,
+  extractRecentConversationContext,
+  formatExportContent,
+  resolveExportPath,
+  ensureExportExtension,
+  buildExportAgentMessage,
+  type ExportFormat,
+} from './conversation-context.js';

@@ -598,6 +598,17 @@ export class AgentDeliveryService {
     this.deps.onChange?.(next);
   }
 
+  clearPendingDiffs(threadId: string, filePath?: string): void {
+    const prev = this.deliveryByThread.get(threadId);
+    if (!prev) return;
+    if (!filePath) {
+      this.setPendingDiffs(threadId, 0, []);
+      return;
+    }
+    const filesChanged = (prev.filesChanged ?? []).filter((f) => f !== filePath);
+    this.setPendingDiffs(threadId, filesChanged.length, filesChanged);
+  }
+
   getNextStepsMessage(threadId: string): string | null {
     const delivery = this.deliveryByThread.get(threadId);
     if (!delivery?.previewUrl && !delivery?.pendingDiffCount) {

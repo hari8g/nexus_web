@@ -1,8 +1,14 @@
 import type { ReactNode } from 'react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { ChatMessage, ToolName } from '@nexus/shared-types';
-import { ChevronRight, Edit, File, Search, Terminal, Trash2 } from 'lucide-react';
+import { ChevronRight, Edit, ExternalLink, File, FolderOpen, Search, Terminal, Trash2 } from 'lucide-react';
 import { Badge } from '../../components/ui/badge';
+import { useKartonProcedure } from '../../hooks/use-karton';
+import { useLayout } from '../../lib/layout-context';
+import { useEditor } from '../main-content/editor-context';
+import { resolvePendingApproval, isPendingApprovalForMessage } from '../../lib/pending-approval-utils';
+import { dispatchFileHighlight } from '../../lib/file-tree-events';
+import { Button } from '../../components/ui/button';
 
 import { EditToolDiffPreview } from './edit-tool-diff-preview';
 
@@ -40,26 +46,48 @@ export function ToolMessageCard({
   message,
   allMessages,
   messageIdx,
+  agentId,
+  pendingApproval,
 }: {
   message: ToolMsg;
   agentId: string;
   allMessages?: ChatMessage[];
   messageIdx?: number;
+  pendingApproval?: ReturnType<typeof resolvePendingApproval>;
 }) {
+  const { fileSystem, agent } = useKartonProcedure();
+  const { openFile } = useEditor();
+  const { openEditor } = useLayout();
   const [expanded, setExpanded] = useState(false);
   const category = toolCategoryOf(message.name);
   const isRunning = message.type === 'running_now';
+  const isAwaitingApproval = message.type === 'tool_request';
+  const showApprovalActions =
+    isAwaitingApproval && isPendingApprovalForMessage(pendingApproval ?? null, message);
   const isError = message.type === 'tool_error' || message.type === 'invalid_params';
   const isRejected = message.type === 'rejected';
   const isSuccess = message.type === 'success';
   const isEditTool = ['edit_file', 'rewrite_file', 'create_file_or_folder'].includes(message.name);
-  const showInlineDiff = isSuccess && isEditTool;
+  const showInlineDiff =
+    isEditTool &&
+    message.name !== 'create_file_or_folder' &&
+    (isSuccess || isAwaitingApproval);
   const showDetails = expanded && (isSuccess || isError);
+  const createdPath =
+    message.name === 'create_file_or_folder' && isSuccess
+      ? String((message.params as { path?: string }).path ?? (message.rawParams as { path?: string }).path ?? '')
+      : '';
+
+  useEffect(() => {
+    if (createdPath) dispatchFileHighlight(createdPath);
+  }, [createdPath]);
 
   return (
     <div
       className={`mb-0.5 overflow-hidden rounded-md border ${
-        isError
+        showApprovalActions
+          ? 'border-nexus-amber/40 bg-nexus-amber/5'
+          : isError
           ? 'border-red-500/20 bg-red-500/5'
           : isRejected
             ? 'border-border-subtle bg-bg-base'
@@ -76,6 +104,7 @@ export function ToolMessageCard({
           {toolSummaryLabel(message)}
         </span>
         {isRunning && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-nexus-blue" />}
+        {showApprovalActions && <span className="text-[10px] font-medium text-nexus-amber">Needs approval</span>}
         {isError && <span className="text-xs text-red-400">error</span>}
         {isRejected && <span className="text-xs text-fg-tertiary">rejected</span>}
         <ChevronRight
@@ -83,6 +112,57 @@ export function ToolMessageCard({
           className={`text-fg-tertiary transition-transform ${expanded ? 'rotate-90' : ''}`}
         />
       </button>
+
+      {isSuccess && message.name === 'create_file_or_folder' && createdPath && (
+        <div className="flex flex-wrap items-center gap-2 border-t border-border-subtle px-2 py-1.5">
+          <span className="truncate font-mono text-[11px] text-fg-secondary">{createdPath}</span>
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 rounded-md border border-border-subtle px-2 py-0.5 text-[10px] text-fg-secondary hover:bg-bg-overlay"
+            onClick={() => {
+              openEditor();
+              void openFile(createdPath);
+            }}
+          >
+            <ExternalLink size={10} /> Open
+          </button>
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 rounded-md border border-border-subtle px-2 py-0.5 text-[10px] text-fg-secondary hover:bg-bg-overlay"
+            onClick={() => {
+              dispatchFileHighlight(createdPath);
+              void fileSystem.openInFinder(createdPath);
+            }}
+          >
+            <FolderOpen size={10} /> Reveal
+          </button>
+        </div>
+      )}
+
+      {showApprovalActions && pendingApproval && (
+        <div className="flex flex-col gap-2 border-t border-nexus-amber/20 px-2 py-2">
+          <p className="text-[11px] font-medium text-nexus-amber">
+            Approval required ({pendingApproval.type})
+          </p>
+          <p className="font-mono text-[11px] text-fg-secondary">{pendingApproval.description}</p>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="accept"
+              size="sm"
+              onClick={() => void agent.approveAction(agentId, pendingApproval.toolId)}
+            >
+              Approve
+            </Button>
+            <Button
+              variant="reject"
+              size="sm"
+              onClick={() => void agent.rejectAction(agentId, pendingApproval.toolId)}
+            >
+              Reject
+            </Button>
+          </div>
+        </div>
+      )}
 
       {showInlineDiff && (
         <EditToolDiffPreview

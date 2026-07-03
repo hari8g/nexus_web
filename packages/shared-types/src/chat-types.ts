@@ -87,6 +87,12 @@ export type CheckpointEntry = {
   fileSnapshotsOfPath: Record<string, string | undefined>;
 };
 
+export type ContextSource =
+  | { type: 'file'; path: string; reason: string }
+  | { type: 'search'; path: string; startLine: number; endLine: number; reason: string }
+  | { type: 'rule'; title: string }
+  | { type: 'memory'; path: string };
+
 export type ChatMessage =
   | {
       role: 'user';
@@ -99,11 +105,19 @@ export type ChatMessage =
       displayContent: string;
       reasoning: string;
       anthropicReasoning: AnthropicReasoning[] | null;
+      contextSources?: ContextSource[];
+      /** Synthetic summary replacing compacted earlier turns. */
+      compacted?: true;
     }
   | StoredToolMessage
   | { role: 'interrupted_streaming_tool'; name: ToolName; mcpServerName: string | undefined }
   | CheckpointEntry
-  | PlanMessage;
+  | PlanMessage
+  | {
+      role: 'mode_escalation_request';
+      toolName: ToolName;
+      suggestedMode: 'agent';
+    };
 
 export type StagingSelection =
   | { type: 'File'; path: string; language: string }
@@ -120,6 +134,10 @@ export type StagingSelection =
 export type SendMessageOptions = {
   /** Force an agent plan for this run even if the global setting is off. */
   forceAgentPlan?: boolean;
+  autoContext?: {
+    injectedBlock: string;
+    sources: ContextSource[];
+  };
 };
 
 export type ChatThread = {

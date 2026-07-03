@@ -1,7 +1,9 @@
-import { useEffect, type MutableRefObject } from 'react';
+import { useEffect, useState, type MutableRefObject } from 'react';
+import { useKartonState } from '../../hooks/use-karton';
 import { useLayout } from '../../lib/layout-context';
 import { useEditor } from '../main-content/editor-context';
 import { EditorFilePane } from '../main-content/editor-file-pane';
+import { ReviewChangesDrawer } from '../main-content/review-changes-drawer';
 import { TerminalPanel } from '../terminal/terminal-panel';
 import { ContentPaneChrome } from './content-pane-chrome';
 import { BrowserPaneBlock, PaneBlock } from './pane-blocks';
@@ -27,6 +29,8 @@ export function ContentPane({
     setContentPaneOpen,
   } = useLayout();
   const { tabs } = useEditor();
+  const activeAgentId = useKartonState((s) => s.activeAgentId);
+  const [reviewOpen, setReviewOpen] = useState(false);
 
   const hasFileTabs = tabs.some((t) => t.kind === 'file');
 
@@ -57,7 +61,10 @@ export function ContentPane({
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden bg-bg-surface/40">
-      <ContentPaneChrome onOpenDevTools={() => devToolsRef.current?.()} />
+      <ContentPaneChrome
+        onOpenDevTools={() => devToolsRef.current?.()}
+        onOpenReviewChanges={() => setReviewOpen(true)}
+      />
 
       <div className="relative min-h-0 flex-1 overflow-hidden p-2">
         <PaneBlock focused className="relative h-full min-h-0 flex-1">
@@ -77,6 +84,13 @@ export function ContentPane({
             </div>
           )}
         </PaneBlock>
+        {activeAgentId && (
+          <ReviewChangesDrawer
+            agentId={activeAgentId}
+            open={reviewOpen}
+            onClose={() => setReviewOpen(false)}
+          />
+        )}
       </div>
     </div>
   );

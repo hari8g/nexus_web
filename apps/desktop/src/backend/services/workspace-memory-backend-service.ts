@@ -52,7 +52,7 @@ export class WorkspaceMemoryBackendService {
             providerName: settings.chatModelSelection!.providerName,
             modelName: settings.chatModelSelection!.modelName,
             settingsOfProvider: settings.settingsOfProvider,
-            onText: (t) => { text = t; },
+            onText: ({ fullText }) => { text = fullText; },
             onFinalMessage: () => resolve(text),
             onError: () => resolve(''),
           });

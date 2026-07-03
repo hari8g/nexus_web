@@ -15,15 +15,20 @@ import type {
 	OverridesOfModel,
 	RawToolCallObj,
 	RawToolParamsObj,
+	RawMCPToolCall,
 	StagingSelection,
+	SendMessageOptions,
 	TerminalResolveReason,
 	ToolCallParams,
 	ToolMessage,
 	ToolName,
 	NexusSettingsState,
+	McpTrustLevel,
+	InternalToolInfo,
 } from '@nexus/shared-types';
 import {
 	approvalTypeOfBuiltinToolName,
+	formatToolApprovalDescription,
 	getErrorMessage,
 	type AgentDeliverySummary,
 } from '@nexus/shared-types';
@@ -32,11 +37,18 @@ import { MessageConverter } from './message-converter.js';
 import type { LlmMessageAdapter } from './llm-adapter.js';
 import type { UsageMeteringService } from './usage-metering.js';
 import { createNoopUsageMetering } from './usage-metering.js';
+import {
+	buildCompactionPrompt,
+	buildCompactedAssistantMessage,
+	selectCompactionRange,
+	shouldCompactThread,
+} from './thread-compaction.js';
 import type { RunContextBlocks } from './convert-to-llm.js';
 import {
 	completeRemainingPlanItems,
 	findLatestPlanMessageIdx,
 	generateAgentPlan,
+	buildPlanExecutionHint,
 	markPlanItemDoneForTool,
 	skipRemainingPlanItems,
 } from './agent-plan.js';
@@ -46,11 +58,12 @@ import {
 	buildAgentTailHints,
 	buildExplorationBudgetHint,
 	buildRepeatReadHint,
+	buildUserIntentHint,
 	createReadOnlyCallCounts,
 	trackReadOnlyCall,
 } from './agent-read-hints.js';
 import { getAgentLoopLimits } from './agent-loop-settings.js';
-import { getLlmStreamStallTimeoutMs } from './agent-loop-limits.js';
+import { getLlmStreamStallTimeoutMs, getLlmStreamTtftTimeoutMs } from './agent-loop-limits.js';
 import { shouldGenerateAgentPlan, shouldUseParallelReadBatching } from './light-agent.js';
 import {
 	buildEditCompletionHint,
@@ -100,7 +113,7 @@ import {
 } from './parallel-read-batch.js';
 import { isCompactableToolName } from './tool-result-compaction.js';
 import { extractRememberIntent, isRememberOnlyMessage, MEMORY_SAVED_CONFIRMATION } from './memory-intent.js';
-import { isABuiltinToolName } from './prompts.js';
+import { isABuiltinToolName, availableTools } from './prompts.js';
 import { rewriteFileContents } from './file-edits.js';
 import { AgentDeliveryService } from './agent-delivery.js';
 
@@ -152,7 +165,7 @@ const formatAgentRunTokenSummary = (totals: AgentRunTokenTotals): string => {
 type ToolCallLoopResult = {
 	awaitingUserApproval?: boolean;
 	interrupted?: boolean;
-	status?: 'ok' | 'error' | 'invalid_params';
+	status?: 'ok' | 'error' | 'invalid_params' | 'mode_escalation';
 };
 
 type AgentStreamPhase = 'idle' | 'llm' | 'tool' | 'awaiting_user' | null;
@@ -168,9 +181,44 @@ type PendingToolApproval = ToolMessage<ToolName> & { type: 'tool_request' };
 const timeout = (ms: number): Promise<void> =>
 	new Promise((resolve) => setTimeout(resolve, ms));
 
+const mcpResultToContent = (result: RawMCPToolCall): string => {
+	if (result.event === 'text' || result.event === 'error') {
+		return result.text ?? '';
+	}
+	if (result.event === 'image') {
+		return `[Image: ${result.image?.mimeType ?? 'unknown'}]`;
+	}
+	if (result.event === 'audio') {
+		return '[Audio response]';
+	}
+	if (result.event === 'resource') {
+		return '[Resource response]';
+	}
+	return '';
+};
+
+const rawParamsToMcpArgs = (raw: RawToolParamsObj): Record<string, unknown> => {
+	const args: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(raw)) {
+		if (value === undefined) continue;
+		try {
+			args[key] = JSON.parse(value);
+		} catch {
+			args[key] = value;
+		}
+	}
+	return args;
+};
+
 export type AgentStreamState =
 	| { type: 'idle' }
-	| { type: 'llm'; requestId: string }
+	| {
+			type: 'llm';
+			requestId: string;
+			reasoning?: string;
+			displayContent?: string;
+	  }
+	| { type: 'planning'; draftText: string }
 	| { type: 'tool'; toolName: ToolName; toolId: string }
 	| { type: 'awaiting_user'; approvalType: 'edits' | 'terminal' | 'MCP tools' };
 
@@ -180,7 +228,13 @@ export type AgentCallbacks = {
 	onIdleStatusChange: (status: { title: string; detail?: string } | null) => void;
 	onDeliveryChange: (delivery: AgentDeliverySummary | null) => void;
 	onError: (error: string) => void;
-	onApprovalRequired: (toolName: ToolName, toolId: string, description: string) => Promise<void>;
+	onTurnComplete?: (thread: ChatThread) => void;
+	onApprovalRequired: (
+		toolName: ToolName,
+		toolId: string,
+		description: string,
+		approvalType: 'edits' | 'terminal' | 'MCP tools',
+	) => Promise<void>;
 };
 
 export class AgentLoop {
@@ -196,6 +250,7 @@ export class AgentLoop {
 	private usageMetering: UsageMeteringService;
 	private deliveryService: AgentDeliveryService;
 	private filesChangedThisRun = new Set<string>();
+	private pendingAutoContext: SendMessageOptions['autoContext'] | null = null;
 
 	private currentRequestId: string | null = null;
 	private isCancelled = false;
@@ -205,9 +260,34 @@ export class AgentLoop {
 	private llmStreamInfo: LlmStreamInfo | null = null;
 	private contextWasTrimmed = false;
 	private toolInterrupt: (() => void) | null = null;
+	private activeMcpAbortController: AbortController | null = null;
 	private pendingToolApproval: PendingToolApproval | null = null;
 	private pendingApprovalType: 'edits' | 'terminal' | 'MCP tools' = 'edits';
 	private forceAgentPlanNextRun = false;
+	private streamPreviewEmitTimer: ReturnType<typeof setTimeout> | null = null;
+	private pendingStreamPreview: { requestId: string; reasoning: string; displayContent: string } | null =
+		null;
+
+	private readonly mcpToolCaller?: (
+		namespacedName: string,
+		args: Record<string, unknown>,
+		signal?: AbortSignal,
+		agentId?: string,
+	) => Promise<RawMCPToolCall>;
+	private readonly getMcpToolMeta?: (namespacedName: string) => {
+		serverName: string;
+		serverId: string;
+		readOnlyHint?: boolean;
+		trustLevel?: McpTrustLevel;
+	} | null;
+	private readonly getMcpTools?: () => InternalToolInfo[];
+	private readonly onMcpCallRejected?: (details: {
+		serverId: string;
+		serverName: string;
+		toolName: string;
+		args: Record<string, unknown>;
+		agentId: string;
+	}) => void;
 
 	private readonly toolErrMsgs = {
 		rejected: 'Tool call was rejected by the user.',
@@ -228,6 +308,26 @@ export class AgentLoop {
 		riafService?: RiafService;
 		usageMetering?: UsageMeteringService;
 		deliveryService: AgentDeliveryService;
+		mcpToolCaller?: (
+			namespacedName: string,
+			args: Record<string, unknown>,
+			signal?: AbortSignal,
+			agentId?: string,
+		) => Promise<RawMCPToolCall>;
+		getMcpToolMeta?: (namespacedName: string) => {
+			serverName: string;
+			serverId: string;
+			readOnlyHint?: boolean;
+			trustLevel?: McpTrustLevel;
+		} | null;
+		getMcpTools?: () => InternalToolInfo[];
+		onMcpCallRejected?: (details: {
+			serverId: string;
+			serverName: string;
+			toolName: string;
+			args: Record<string, unknown>;
+			agentId: string;
+		}) => void;
 	}) {
 		this.id = opts.id ?? uuidv4();
 		this.thread = opts.thread ?? {
@@ -246,6 +346,10 @@ export class AgentLoop {
 		this.riafService = opts.riafService;
 		this.usageMetering = opts.usageMetering ?? createNoopUsageMetering();
 		this.deliveryService = opts.deliveryService;
+		this.mcpToolCaller = opts.mcpToolCaller;
+		this.getMcpToolMeta = opts.getMcpToolMeta;
+		this.getMcpTools = opts.getMcpTools;
+		this.onMcpCallRejected = opts.onMcpCallRejected;
 		this.deliveryService.setOnChange((delivery) => {
 			this.callbacks.onDeliveryChange(delivery);
 		});
@@ -253,6 +357,62 @@ export class AgentLoop {
 
 	get currentThread(): ChatThread {
 		return this.thread;
+	}
+
+	replaceThread(thread: ChatThread): void {
+		this.thread = thread;
+		this.callbacks.onStateChange(this.thread);
+	}
+
+	async compactHistoryIfNeeded(opts: {
+		enabled: boolean;
+		contextWindow: number;
+		summarize: (prompt: string) => Promise<string>;
+	}): Promise<boolean> {
+		if (!opts.enabled || opts.contextWindow <= 0) {
+			return false;
+		}
+		if (!shouldCompactThread(this.thread.messages, opts.contextWindow)) {
+			return false;
+		}
+		const range = selectCompactionRange(this.thread.messages);
+		if (!range) {
+			return false;
+		}
+		const prompt = [
+			'Summarize the following conversation history concisely for context retention.',
+			'Preserve key decisions, file paths, errors, and open tasks.',
+			'',
+			buildCompactionPrompt(range.messages),
+		].join('\n');
+		const summary = (await opts.summarize(prompt)).trim();
+		if (!summary) {
+			return false;
+		}
+		const compactedMsg = buildCompactedAssistantMessage(range.messages.length, summary);
+		this.thread = {
+			...this.thread,
+			messages: [compactedMsg, ...this.thread.messages.slice(range.endIndex)],
+			updatedAt: Date.now(),
+		};
+		this.callbacks.onStateChange(this.thread);
+		return true;
+	}
+
+	async resumeAfterModeEscalation(): Promise<void> {
+		const last = this.thread.messages.at(-1);
+		if (last?.role !== 'mode_escalation_request') {
+			return;
+		}
+		this.thread = {
+			...this.thread,
+			messages: this.thread.messages.slice(0, -1),
+			updatedAt: Date.now(),
+		};
+		this.callbacks.onStateChange(this.thread);
+		this.isCancelled = false;
+		this.interruptedWhenIdle = false;
+		await this._runChatAgent({});
 	}
 
 	updateSettings(settings: NexusSettingsState): void {
@@ -338,13 +498,14 @@ export class AgentLoop {
 	async sendMessage(
 		content: string,
 		stagingSelections?: unknown[],
-		options?: { forceAgentPlan?: boolean },
+		options?: SendMessageOptions,
 	): Promise<void> {
 		if (this.isRunningAgent) {
 			return;
 		}
 
 		this.forceAgentPlanNextRun = options?.forceAgentPlan === true;
+		this.pendingAutoContext = options?.autoContext ?? null;
 
 		this.isCancelled = false;
 		this.interruptedWhenIdle = false;
@@ -382,6 +543,7 @@ export class AgentLoop {
 	cancel(): void {
 		this.isCancelled = true;
 		this.interruptedWhenIdle = true;
+		this.activeMcpAbortController?.abort();
 
 		if (this.currentRequestId) {
 			this.llmAdapter.abort(this.currentRequestId);
@@ -514,14 +676,73 @@ export class AgentLoop {
 		this.callbacks.onIdleStatusChange({ title, detail });
 	}
 
-	private _setStreamStateLlm(requestId: string): void {
+	private _setStreamStateLlm(
+		requestId: string,
+		preview?: { reasoning?: string; displayContent?: string },
+	): void {
 		this.streamPhase = 'llm';
 		this.currentRequestId = requestId;
-		this.callbacks.onStreamStateChange({ type: 'llm', requestId });
+		this.callbacks.onIdleStatusChange(null);
+		this.callbacks.onStreamStateChange({
+			type: 'llm',
+			requestId,
+			reasoning: preview?.reasoning,
+			displayContent: preview?.displayContent,
+		});
+	}
+
+	private _setStreamStatePlanning(draftText: string): void {
+		this.streamPhase = 'idle';
+		this.callbacks.onIdleStatusChange({
+			title: 'Generating plan',
+			detail: 'Outlining steps from your message and attachments',
+		});
+		this.callbacks.onStreamStateChange({ type: 'planning', draftText });
+	}
+
+	private _clearStreamPreviewTimer(): void {
+		if (this.streamPreviewEmitTimer) {
+			clearTimeout(this.streamPreviewEmitTimer);
+			this.streamPreviewEmitTimer = null;
+		}
+		this.pendingStreamPreview = null;
+	}
+
+	private _emitStreamPreviewThrottled(
+		requestId: string,
+		reasoning: string,
+		displayContent: string,
+	): void {
+		this.pendingStreamPreview = { requestId, reasoning, displayContent };
+		if (this.streamPreviewEmitTimer) return;
+		this.streamPreviewEmitTimer = setTimeout(() => {
+			this.streamPreviewEmitTimer = null;
+			const pending = this.pendingStreamPreview;
+			if (!pending || pending.requestId !== requestId) return;
+			this.callbacks.onStreamStateChange({
+				type: 'llm',
+				requestId,
+				reasoning: pending.reasoning || undefined,
+				displayContent: pending.displayContent || undefined,
+			});
+		}, 120);
+	}
+
+	private _flushStreamPreview(requestId: string): void {
+		this._clearStreamPreviewTimer();
+		const info = this.llmStreamInfo;
+		if (!info) return;
+		this.callbacks.onStreamStateChange({
+			type: 'llm',
+			requestId,
+			reasoning: info.reasoningSoFar || undefined,
+			displayContent: info.displayContentSoFar || undefined,
+		});
 	}
 
 	private _setStreamStateTool(toolName: ToolName, toolId: string): void {
 		this.streamPhase = 'tool';
+		this.callbacks.onIdleStatusChange(null);
 		this.callbacks.onStreamStateChange({ type: 'tool', toolName, toolId });
 	}
 
@@ -535,9 +756,11 @@ export class AgentLoop {
 	private _finishRun(awaitingUser: 'awaiting_user' | null): void {
 		this.isRunningAgent = false;
 		this.forceAgentPlanNextRun = false;
+		this.pendingAutoContext = null;
 		this.currentRequestId = null;
 		this.llmStreamInfo = null;
 		this.toolInterrupt = null;
+		this._clearStreamPreviewTimer();
 
 		if (awaitingUser) {
 			this._setStreamStateAwaitingUser(this.pendingApprovalType);
@@ -547,6 +770,7 @@ export class AgentLoop {
 		this.streamPhase = null;
 		this.callbacks.onIdleStatusChange(null);
 		this.callbacks.onStreamStateChange({ type: 'idle' });
+		this.callbacks.onTurnComplete?.(this.thread);
 	}
 
 	private _trackFileChangeForDelivery(toolName: ToolName, toolParams: ToolCallParams<ToolName>): void {
@@ -633,8 +857,40 @@ export class AgentLoop {
 		this._editMessageAt(planIdx, completeRemainingPlanItems(planMessage));
 	}
 
+	private _shouldEscalateToBuildMode(toolName: ToolName): boolean {
+		const { chatMode } = this.settings.globalSettings;
+		if (chatMode === 'agent') {
+			return false;
+		}
+		const allowed = availableTools(chatMode, this.getMcpTools?.());
+		if (!allowed) {
+			return true;
+		}
+		return !allowed.some((tool) => tool.name === toolName);
+	}
+
+	private _emitModeEscalation(toolName: ToolName): ToolCallLoopResult {
+		this._appendMessage({
+			role: 'mode_escalation_request',
+			toolName,
+			suggestedMode: 'agent',
+		});
+		return { status: 'mode_escalation' };
+	}
+
 	private _rejectToolMessage(lastMsg: PendingToolApproval): void {
 		const { name, id, rawParams, params, mcpServerName } = lastMsg;
+		if (this.pendingApprovalType === 'MCP tools' || mcpServerName) {
+			const meta = this.getMcpToolMeta?.(name);
+			const args = (params ?? rawParams) as Record<string, unknown>;
+			this.onMcpCallRejected?.({
+				serverId: meta?.serverId ?? '',
+				serverName: meta?.serverName ?? mcpServerName ?? 'unknown',
+				toolName: name,
+				args,
+				agentId: this.id,
+			});
+		}
 		this._updateLatestTool({
 			role: 'tool',
 			type: 'rejected',
@@ -646,6 +902,151 @@ export class AgentLoop {
 			rawParams,
 			mcpServerName,
 		});
+	}
+
+	private async _runMcpToolCall(
+		toolName: ToolName,
+		toolId: string,
+		mcpServerName: string | undefined,
+		opts: ({ preapproved: true; unvalidatedToolParams: RawToolParamsObj; validatedParams: ToolCallParams<ToolName> } | { preapproved: false; unvalidatedToolParams: RawToolParamsObj }) & {
+			batchInsert?: boolean;
+		},
+	): Promise<ToolCallLoopResult> {
+		const meta = this.getMcpToolMeta?.(toolName);
+		const resolvedMcpServerName = meta?.serverName ?? mcpServerName;
+
+		if (!this.mcpToolCaller) {
+			this._updateLatestTool(
+				{
+					role: 'tool',
+					type: 'tool_error',
+					params: opts.unvalidatedToolParams,
+					result: 'MCP tools are not available.',
+					name: toolName,
+					content: 'MCP tools are not available.',
+					id: toolId,
+					rawParams: opts.unvalidatedToolParams,
+					mcpServerName: resolvedMcpServerName,
+				},
+				{ batchInsert: opts.batchInsert },
+			);
+			return { status: 'error' };
+		}
+
+		if (!opts.preapproved) {
+			const globalAutoApprove = this.settings.globalSettings.autoApprove['MCP tools'];
+			const trustLevel = meta?.trustLevel ?? 'always_ask';
+			const autoApprove =
+				globalAutoApprove ||
+				trustLevel === 'auto_all' ||
+				(trustLevel === 'auto_readonly' && meta?.readOnlyHint === true);
+
+			this._appendMessage({
+				role: 'tool',
+				type: 'tool_request',
+				content: '(Awaiting user permission...)',
+				result: null,
+				name: toolName,
+				params: opts.unvalidatedToolParams,
+				id: toolId,
+				rawParams: opts.unvalidatedToolParams,
+				mcpServerName: resolvedMcpServerName,
+			} as ChatMessage & { role: 'tool' });
+
+			if (!autoApprove) {
+				this.pendingToolApproval = {
+					role: 'tool',
+					type: 'tool_request',
+					content: '(Awaiting user permission...)',
+					result: null,
+					name: toolName,
+					params: opts.unvalidatedToolParams as ToolCallParams<ToolName>,
+					id: toolId,
+					rawParams: opts.unvalidatedToolParams,
+					mcpServerName: resolvedMcpServerName,
+				} as PendingToolApproval;
+				this.pendingApprovalType = 'MCP tools';
+				void this.callbacks.onApprovalRequired(
+					toolName,
+					toolId,
+					formatToolApprovalDescription(toolName, opts.unvalidatedToolParams as Record<string, unknown>),
+					'MCP tools',
+				);
+				return { awaitingUserApproval: true };
+			}
+		}
+
+		const runningTool = {
+			role: 'tool',
+			type: 'running_now',
+			name: toolName,
+			params: opts.unvalidatedToolParams,
+			content: '(calling MCP tool...)',
+			result: null,
+			id: toolId,
+			rawParams: opts.unvalidatedToolParams,
+			mcpServerName: resolvedMcpServerName,
+		} as const;
+		this._updateLatestTool(runningTool as ChatMessage & { role: 'tool' }, { batchInsert: opts.batchInsert });
+		this._setStreamStateTool(toolName, toolId);
+
+		const abortController = new AbortController();
+		this.activeMcpAbortController = abortController;
+
+		try {
+			const mcpResult = await this.mcpToolCaller(
+				toolName,
+				rawParamsToMcpArgs(opts.unvalidatedToolParams),
+				abortController.signal,
+				this.id,
+			);
+
+			if (this.isCancelled) {
+				return { interrupted: true };
+			}
+
+			const content = mcpResultToContent(mcpResult);
+			const isError = mcpResult.event === 'error';
+
+			this._updateLatestTool(
+				{
+					role: 'tool',
+					type: isError ? 'tool_error' : 'success',
+					params: opts.unvalidatedToolParams,
+					result: mcpResult,
+					name: toolName,
+					content,
+					id: toolId,
+					rawParams: opts.unvalidatedToolParams,
+					mcpServerName: resolvedMcpServerName ?? mcpResult.serverName,
+				} as ChatMessage & { role: 'tool' },
+				{ batchInsert: opts.batchInsert },
+			);
+
+			return isError ? { status: 'error' } : { status: 'ok' };
+		} catch (error) {
+			if (this.isCancelled || abortController.signal.aborted) {
+				return { interrupted: true };
+			}
+			const errorMessage = getErrorMessage(error);
+			this._updateLatestTool(
+				{
+					role: 'tool',
+					type: 'tool_error',
+					params: opts.unvalidatedToolParams,
+					result: errorMessage,
+					name: toolName,
+					content: errorMessage,
+					id: toolId,
+					rawParams: opts.unvalidatedToolParams,
+					mcpServerName: resolvedMcpServerName,
+				} as ChatMessage & { role: 'tool' },
+				{ batchInsert: opts.batchInsert },
+			);
+			return { status: 'error' };
+		} finally {
+			this.activeMcpAbortController = null;
+		}
 	}
 
 	private _runToolCall = async (
@@ -667,21 +1068,7 @@ export class AgentLoop {
 		const isBuiltInTool = isABuiltinToolName(toolName);
 
 		if (!isBuiltInTool) {
-			this._updateLatestTool(
-				{
-					role: 'tool',
-					type: 'tool_error',
-					params: opts.unvalidatedToolParams,
-					result: 'MCP tools are not supported in this environment.',
-					name: toolName,
-					content: 'MCP tools are not supported in this environment.',
-					id: toolId,
-					rawParams: opts.unvalidatedToolParams,
-					mcpServerName,
-				},
-				{ batchInsert: opts.batchInsert },
-			);
-			return { status: 'error' };
+			return this._runMcpToolCall(toolName, toolId, mcpServerName, opts);
 		}
 
 		if (!opts.preapproved) {
@@ -756,7 +1143,8 @@ export class AgentLoop {
 					void this.callbacks.onApprovalRequired(
 						toolName,
 						toolId,
-						`${toolName}: ${JSON.stringify(toolParams)}`,
+						formatToolApprovalDescription(toolName, toolParams as Record<string, unknown>),
+						approvalType,
 					);
 					return { awaitingUserApproval: true };
 				}
@@ -1170,7 +1558,7 @@ export class AgentLoop {
 				modelSelection &&
 				(shouldGenerateAgentPlan(this.settings.globalSettings) || this.forceAgentPlanNextRun)
 			) {
-				this._setIdleStatus('Generating plan', 'Asking the model to outline next steps');
+				this._setIdleStatus('Generating plan', 'Reading your message and attachments');
 				const chatMessages = this.thread.messages;
 				const plan = await generateAgentPlan({
 					llmMessageService: this.llmAdapter,
@@ -1182,6 +1570,10 @@ export class AgentLoop {
 					chatMessages,
 					threadId: this.id,
 					usageMeteringService: this.usageMetering,
+					onPlanStream: (draftText) => {
+						if (this.isCancelled) return;
+						this._setStreamStatePlanning(draftText);
+					},
 				});
 				if (plan) {
 					this._appendMessage(plan);
@@ -1192,6 +1584,12 @@ export class AgentLoop {
 			if (modelSelection) {
 				this._setIdleStatus('Building workspace context', 'Loading directory tree, rules, and memory');
 				precomputedRunContext = await this.messageConverter.buildRunContext({ chatMode, modelSelection });
+				if (this.pendingAutoContext?.injectedBlock) {
+					precomputedRunContext = {
+						...precomputedRunContext,
+						stableBlock: `${precomputedRunContext.stableBlock}\n\n${this.pendingAutoContext.injectedBlock}`.trim(),
+					};
+				}
 			}
 
 			while (shouldSendAnotherMessage) {
@@ -1223,6 +1621,15 @@ export class AgentLoop {
 
 				const chatMessages = this.thread.messages;
 				const globalSettings = this.settings.globalSettings;
+				const latestPlanIdx = findLatestPlanMessageIdx(this.thread.messages);
+				const latestPlan =
+					latestPlanIdx >= 0 && this.thread.messages[latestPlanIdx]?.role === 'plan'
+						? this.thread.messages[latestPlanIdx]
+						: null;
+				const planExecutionHint = buildPlanExecutionHint(
+					latestPlan?.role === 'plan' ? latestPlan : null,
+				);
+				const userIntentHint = buildUserIntentHint(this.thread.messages);
 				const agentTailHints = buildAgentTailHints({
 					repeatEditHint: buildRepeatEditHint(fileEditCounts),
 					repeatReadHint: buildRepeatReadHint(readOnlyCallCounts),
@@ -1235,6 +1642,8 @@ export class AgentLoop {
 					),
 					sandboxVerificationHint,
 					editCompletionHint,
+					planExecutionHint,
+					userIntentHint,
 				});
 				sandboxVerificationHint = '';
 				editCompletionHint = '';
@@ -1317,6 +1726,7 @@ export class AgentLoop {
 					let stallTimer: ReturnType<typeof setTimeout> | undefined;
 					let messageResolved = false;
 					let editStreamStarted = false;
+					let receivedStreamActivity = false;
 
 					const resolveMessageOnce = (res: ResTypes) => {
 						if (messageResolved) {
@@ -1329,28 +1739,34 @@ export class AgentLoop {
 						resolveMessage(res);
 					};
 
-					const resetStallTimer = () => {
+					const scheduleStallTimer = () => {
 						if (stallTimer) {
 							clearTimeout(stallTimer);
 						}
-						const stallTimeoutMs = getLlmStreamStallTimeoutMs(
+						const betweenTokensMs = getLlmStreamStallTimeoutMs(
 							agentLoopLimits.llmStreamStallTimeoutMs,
 							editStreamStarted,
 						);
+						const timeoutMs = receivedStreamActivity
+							? betweenTokensMs
+							: getLlmStreamTtftTimeoutMs(agentLoopLimits.llmStreamStallTimeoutMs);
+						const stallMessage = editStreamStarted
+							? 'Edit generation stalled — no tokens received for an extended period. Retrying…'
+							: receivedStreamActivity
+								? `Model stream stalled — no tokens received for ${Math.round(betweenTokensMs / 1000)} seconds.`
+								: `Model stream stalled — no response from the model for ${Math.round(timeoutMs / 1000)} seconds. Retrying…`;
 						stallTimer = setTimeout(() => {
 							resolveMessageOnce({
 								type: 'llmError',
 								error: {
-									message: editStreamStarted
-										? 'Edit generation stalled — no tokens received for an extended period. Retrying…'
-										: 'Model stream stalled — no tokens received for 60 seconds.',
+									message: stallMessage,
 									fullError: null,
 								},
 							});
 							if (llmCancelToken) {
 								this.llmAdapter.abort(llmCancelToken);
 							}
-						}, stallTimeoutMs);
+						}, timeoutMs);
 					};
 
 					this._setIdleStatus(
@@ -1376,7 +1792,8 @@ export class AgentLoop {
 						volatileSystemMessage,
 						threadId: this.id,
 						onText: ({ fullText, fullReasoning, toolCall }) => {
-							resetStallTimer();
+							receivedStreamActivity = true;
+							scheduleStallTimer();
 							if (shouldTraceEditToolCall(toolCall)) {
 								const signature = `${toolCall!.name}|${toolCall!.isDone}|${toolCall!.doneParams.join(',')}|${Object.keys(toolCall!.rawParams).join(',')}`;
 								if (signature !== lastEditStreamSignature) {
@@ -1392,7 +1809,11 @@ export class AgentLoop {
 								toolCallSoFar: toolCall ?? null,
 							};
 							if (llmCancelToken) {
-								this._setStreamStateLlm(llmCancelToken);
+								this._setStreamStateLlm(llmCancelToken, {
+									reasoning: fullReasoning,
+									displayContent: fullText,
+								});
+								this._emitStreamPreviewThrottled(llmCancelToken, fullReasoning, fullText);
 							}
 						},
 						onFinalMessage: async ({ fullText, fullReasoning, toolCall, anthropicReasoning, usage }) => {
@@ -1463,10 +1884,13 @@ export class AgentLoop {
 						toolCallSoFar: null,
 					};
 					this._setStreamStateLlm(llmCancelToken);
-					resetStallTimer();
+					scheduleStallTimer();
 					const llmRes = await messageIsDonePromise;
 
 					if (this.streamPhase !== 'llm' && this.streamPhase !== 'idle') {
+						if (this.isRunningAgent) {
+							this._finishRun(this.streamPhase === 'awaiting_user' ? 'awaiting_user' : null);
+						}
 						return;
 					}
 
@@ -1477,6 +1901,9 @@ export class AgentLoop {
 
 					if (llmRes.type === 'llmError') {
 						const { error } = llmRes;
+						if (error && isStreamStallLLMError(error) && chatMode === 'agent') {
+							editCompletionTracker.interruptedEditTool = true;
+						}
 						if (editStreamStarted && error && isStreamStallLLMError(error)) {
 							const toolCallSoFar = this.llmStreamInfo?.toolCallSoFar;
 							if (toolCallSoFar && isEditToolName(toolCallSoFar.name)) {
@@ -1496,7 +1923,9 @@ export class AgentLoop {
 							const retryReason =
 								error && isRateLimitLLMError(error)
 									? `Rate limit — waiting ${Math.ceil(retryDelayMs / 1000)}s (context trimmed)`
-									: `Attempt ${nAttempts + 1} of ${maxRetries} after a transient error`;
+									: error && isStreamStallLLMError(error)
+										? `Stream stalled — retrying (${nAttempts + 1}/${maxRetries})`
+										: `Attempt ${nAttempts + 1} of ${maxRetries} after a transient error`;
 							this._setIdleStatus('Retrying model request', retryReason);
 							await timeout(retryDelayMs);
 							if (this.interruptedWhenIdle || this.isCancelled) {
@@ -1506,12 +1935,24 @@ export class AgentLoop {
 							continue;
 						}
 
-						if (
-							editStreamStarted &&
+						const lastUserMessage = [...chatMessages].reverse().find((m) => m.role === 'user');
+						const userMessageText = lastUserMessage?.role === 'user' ? lastUserMessage.content : '';
+						const shouldNudgeAfterStall =
 							error &&
 							isStreamStallLLMError(error) &&
-							editCompletionTracker.nudgeCount < MAX_EDIT_COMPLETION_NUDGES
-						) {
+							editCompletionTracker.nudgeCount < MAX_EDIT_COMPLETION_NUDGES &&
+							(editStreamStarted ||
+								editCompletionTracker.interruptedEditTool ||
+								(chatMode === 'agent' && this.filesChangedThisRun.size > 0) ||
+								needsEditCompletion({
+									tracker: editCompletionTracker,
+									fileEditCounts,
+									readOnlyCallCount: readOnlyCallCounts.total,
+									userMessage: userMessageText,
+									chatMode,
+								}));
+
+						if (shouldNudgeAfterStall) {
 							const toolCallSoFar = this.llmStreamInfo?.toolCallSoFar;
 							if (toolCallSoFar && isEditToolName(toolCallSoFar.name)) {
 								this._appendMessage({
@@ -1525,6 +1966,11 @@ export class AgentLoop {
 							editCompletionHint = buildEditCompletionHint({ interruptedEditTool: true });
 							shouldSendAnotherMessage = true;
 							warnEditDiagnostic('completion_nudge', { turn: nMessagesSent, reason: 'stream_stall_exhausted' });
+							await prepareMessagesForTurn(true);
+							this._setIdleStatus(
+								'Recovering from stall',
+								'Retrying with trimmed context — previous model response timed out',
+							);
 							break;
 						}
 
@@ -1571,6 +2017,9 @@ export class AgentLoop {
 						displayContent: info.fullText,
 						reasoning: info.fullReasoning,
 						anthropicReasoning: info.anthropicReasoning,
+						...(nMessagesSent === 1 && this.pendingAutoContext?.sources?.length
+							? { contextSources: this.pendingAutoContext.sources }
+							: {}),
 					});
 
 					this._setIdleStatus(
@@ -1596,7 +2045,9 @@ export class AgentLoop {
 
 					if (toolCall) {
 						let toolResult: ToolCallLoopResult;
-						if (
+						if (this._shouldEscalateToBuildMode(toolCall.name)) {
+							toolResult = this._emitModeEscalation(toolCall.name);
+						} else if (
 							isReadOnlyBatchTool(toolCall.name) &&
 							shouldUseParallelReadBatching(this.settings.globalSettings)
 						) {
@@ -1624,8 +2075,13 @@ export class AgentLoop {
 							this._finishRun(null);
 							return;
 						}
+						if (toolResult.status === 'mode_escalation') {
+							shouldSendAnotherMessage = false;
+							break;
+						}
 						if (toolResult.awaitingUserApproval) {
 							isRunningWhenEnd = 'awaiting_user';
+							break;
 						} else if (toolResult.status === 'error' || toolResult.status === 'invalid_params') {
 							if (toolResult.status === 'invalid_params' && isEditToolName(toolCall.name)) {
 								const lastToolMsg = this.thread.messages.filter((m) => m.role === 'tool').at(-1);

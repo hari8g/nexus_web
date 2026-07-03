@@ -2,7 +2,7 @@
  * Materialize hoisted dependencies under apps/desktop/node_modules for electron-packager.
  * pnpm workspaces often keep transitive deps only at the monorepo root.
  */
-import { existsSync, lstatSync, mkdirSync, readdirSync, symlinkSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, symlinkSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -48,3 +48,28 @@ for (const name of readdirSync(rootNodeModules)) {
 }
 
 console.log('[prepare-packaging] linked root node_modules into apps/desktop/node_modules');
+
+for (const bundleName of ['mcp-os', 'mcp-shell']) {
+  const srcPkg = path.join(rootDir, 'packages', bundleName);
+  const distDir = path.join(srcPkg, 'dist');
+  if (!existsSync(distDir)) {
+    console.warn(`[prepare-packaging] skip ${bundleName}: dist not built`);
+    continue;
+  }
+  const dest = path.join(appDir, 'packaging-resources', bundleName);
+  mkdirSync(dest, { recursive: true });
+  cpSync(distDir, dest, { recursive: true });
+  cpSync(path.join(srcPkg, 'package.json'), path.join(dest, 'package.json'));
+  console.log(`[prepare-packaging] staged ${bundleName} -> packaging-resources/${bundleName}`);
+  try {
+    const { execFileSync } = await import('node:child_process');
+    execFileSync('npm', ['install', '--omit=dev', '--no-fund', '--no-audit'], {
+      cwd: dest,
+      stdio: 'inherit',
+      env: process.env,
+    });
+    console.log(`[prepare-packaging] installed ${bundleName} dependencies`);
+  } catch (err) {
+    console.warn(`[prepare-packaging] ${bundleName} npm install failed:`, err);
+  }
+}

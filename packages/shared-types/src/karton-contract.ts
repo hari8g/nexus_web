@@ -10,6 +10,8 @@ import type { CodebaseSearchResult, ExtractedSymbol, WorkspaceProfile } from './
 import type { ChatMode, ModelSelection, ProviderName, SettingsOfProvider } from './settings-types.js';
 import { defaultSettingsOfProvider as defaultProviderSettings } from './settings-types.js';
 import type { ToolName } from './tools-types.js';
+import type { McpServerRuntimeState } from './mcp-types.js';
+import type { McpTrustLevel } from './mcp-types.js';
 import type { WorkspaceMemory, WorkspaceRule } from './workspace-types.js';
 
 // ─── App State (what the UI reads via useKartonState) ─────────────────────
@@ -35,6 +37,8 @@ export type NexusAppState = {
     filterAgentsByActiveWorkspace: boolean;
   };
   notifications: AppNotification[];
+  /** Live MCP server runtime status keyed by server id. */
+  mcp: Record<string, McpServerRuntimeState>;
 };
 
 export type AgentInstanceState = {
@@ -75,7 +79,15 @@ export type AgentDeliverySummary = {
 
 export type AgentStreamState =
   | { type: 'idle' }
-  | { type: 'llm'; requestId: string }
+  | {
+      type: 'llm';
+      requestId: string;
+      /** Live reasoning tokens from the model stream (when supported). */
+      reasoning?: string;
+      /** Live assistant text tokens from the model stream. */
+      displayContent?: string;
+    }
+  | { type: 'planning'; draftText: string }
   | { type: 'tool'; toolName: ToolName; toolId: string }
   | { type: 'awaiting_user'; approvalType: 'edits' | 'terminal' | 'MCP tools' };
 
@@ -151,6 +163,9 @@ export type NexusAppSettingsState = {
   enableContextAgents?: boolean;
   autoInjectRules?: boolean;
   attachmentMaxMB?: number;
+  enableAutoContext?: boolean;
+  enableConversationCompaction?: boolean;
+  network: NexusNetworkSettings;
 };
 
 export type MCPServerConfig = {
@@ -160,6 +175,23 @@ export type MCPServerConfig = {
   args: string[];
   env: Record<string, string>;
   enabled: boolean;
+  trustLevel?: McpTrustLevel;
+  presetId?: string;
+  timeoutMs?: number;
+  /** Where this server definition originated. */
+  configSource?: 'settings' | 'global' | 'workspace';
+  /** Set for workspace-scoped servers from `.nexusdesk/mcp.json`. */
+  workspacePath?: string;
+};
+
+/** Proxy / TLS settings for MCP child processes (Phase D). */
+export type NexusNetworkSettings = {
+  httpProxy: string;
+  httpsProxy: string;
+  noProxy: string;
+  extraCaCertPath: string;
+  /** When true, reject `npx` servers and prefer local installs for presets. */
+  mcpOfflineResolution: boolean;
 };
 
 export type AppNotification = {
@@ -187,7 +219,7 @@ export type SymbolResult = ExtractedSymbol;
 // ─── Server Procedures (frontend calls backend via useKartonProcedure) ───
 
 export type NexusAppServerProcedures = {
-  agent: {
+    agent: {
     create: (opts: {
       workspacePaths: string[];
       chatMode?: ChatMode;
@@ -200,6 +232,7 @@ export type NexusAppServerProcedures = {
       stagingSelections?: StagingSelection[],
       options?: SendMessageOptions,
     ) => Promise<void>;
+    resumeAfterModeEscalation: (agentId: string) => Promise<void>;
     cancelRun: (agentId: string) => Promise<void>;
     rename: (agentId: string, name: string | null) => Promise<void>;
     approveAction: (agentId: string, toolId: string) => Promise<void>;
@@ -212,7 +245,7 @@ export type NexusAppServerProcedures = {
     ensurePreviewLive: (
       agentId: string,
     ) => Promise<{ opened: boolean; restartedServer: boolean }>;
-    clearDeliveryPendingDiffs: (agentId: string) => Promise<void>;
+    clearDeliveryPendingDiffs: (agentId: string, filePath?: string) => Promise<void>;
     editUserMessage: (
       agentId: string,
       messageIdx: number,
@@ -266,6 +299,16 @@ export type NexusAppServerProcedures = {
     testProviderConnection: (
       providerName: ProviderName,
     ) => Promise<{ ok: boolean; error?: string }>;
+    importMcpConfig: () => Promise<{ imported: number; skipped: number }>;
+    resolveMcpPreset: (
+      presetId: string,
+      options?: { filesystemRoots?: string[] },
+    ) => Promise<MCPServerConfig>;
+  };
+  mcp: {
+    testServer: (cfg: MCPServerConfig) => Promise<{ ok: boolean; toolCount?: number; error?: string }>;
+    getServerLogs: (serverId: string) => Promise<string[]>;
+    listTools: (serverId: string) => Promise<import('./mcp-types.js').McpToolDef[]>;
   };
   workspace: {
     openPicker: () => Promise<string | null>;
@@ -372,6 +415,8 @@ export type NexusDeskState = NexusAppState & {
     activePanel: 'chat' | 'workspace' | 'meeting' | 'settings';
     rulesEditorOpen: boolean;
     meetingPanelOpen: boolean;
+    /** Set after boot when persisted threads are hydrated into the agent rail. */
+    hydratedThreadCount?: number;
   };
 };
 
@@ -396,7 +441,7 @@ export const defaultNexusAppSettingsState: NexusAppSettingsState = {
   maxAgentIterations: 25,
   maxReadOnlyCalls: 12,
   maxConsecutiveToolFails: 3,
-  autoApproveEdits: false,
+  autoApproveEdits: true,
   autoApproveTerminal: false,
   autoApproveMCP: false,
   webSearchApiKey: '',
@@ -409,6 +454,15 @@ export const defaultNexusAppSettingsState: NexusAppSettingsState = {
   enableContextAgents: true,
   autoInjectRules: true,
   attachmentMaxMB: 50,
+  enableAutoContext: true,
+  enableConversationCompaction: false,
+  network: {
+    httpProxy: '',
+    httpsProxy: '',
+    noProxy: '',
+    extraCaCertPath: '',
+    mcpOfflineResolution: false,
+  },
 };
 
 export const defaultNexusAppState: NexusAppState = {
@@ -430,6 +484,7 @@ export const defaultNexusAppState: NexusAppState = {
     filterAgentsByActiveWorkspace: false,
   },
   notifications: [],
+  mcp: {},
 };
 
 export const defaultNexusDeskState: NexusDeskState = {

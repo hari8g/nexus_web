@@ -12,6 +12,11 @@ const PLAN_SYSTEM_MESSAGE = [
 	'You help a coding agent plan its work before using tools.',
 	'In 3-7 bullet points, list the concrete steps you will take to complete the user task.',
 	'Use infinitive verb form (e.g. "Read Sidebar.tsx", "Create Spinner component").',
+	'When the user message includes attachments or file selections under SELECTIONS, treat them as already available — plan to read and use that content directly. Never ask the user to upload or share files that are already attached.',
+	'Match the user\'s exact deliverable: file type, extension, name, and folder they specify (e.g. ".doc in the same folder"). Plan to create or write that exact output — do not plan to edit unrelated files from earlier turns unless the user explicitly asks.',
+	'When the user says "this/that/it" or asks to save conversation content to a file, plan to use the prior assistant reply as the content — never claim no context exists if the thread contains a recent answer.',
+	'For document files (.doc, .md, .txt), plan to write content directly with create_file_or_folder — never plan a Python script whose only job is generating the document.',
+	'For document explanation tasks, plan to read the attachment content and synthesize the answer — do not plan a step that says no attachment was found.',
 	'For styling/theming or multi-section updates to one file, plan ONE read and ONE combined edit — never multiple separate edits to the same file.',
 	'Output only the bullet list — no intro, no prose, no markdown headings.',
 	'One step per line, prefixed with "- ".',
@@ -58,15 +63,22 @@ const withPlanTokenCap = (
 	} as OverridesOfModel;
 };
 
-const summarizeUserTask = (chatMessages: ChatMessage[]): string => {
-	for (let i = chatMessages.length - 1; i >= 0; i--) {
-		const m = chatMessages[i];
-		if (m.role === 'user') {
-			const text = m.displayContent?.trim() || m.content?.trim();
-			if (text) return text.slice(0, 2000);
-		}
-	}
-	return '(No user message found)';
+export const buildPlanExecutionHint = (plan: PlanMessage | null): string => {
+	if (!plan || plan.items.length === 0) return '';
+	const done = plan.items
+		.filter((item) => item.status === 'done')
+		.map((item) => `- [done] ${item.text}`)
+		.join('\n');
+	const pending = plan.items
+		.filter((item) => item.status === 'pending')
+		.map((item) => `- ${item.text}`)
+		.join('\n');
+	if (!done && !pending) return '';
+	return `\n\n<execution_plan>
+Follow this plan from the planning phase. Attachments and selections in the user message are already in context — do not ask the user to re-upload them.
+Execute the remaining steps exactly as planned. Honor the file type, extension, and path the user requested — do not substitute a different format (e.g. do not rewrite a .py file when the user asked for a .doc).
+${done ? `\nCompleted:\n${done}` : ''}${pending ? `\nRemaining:\n${pending}` : ''}
+</execution_plan>`;
 };
 
 export const generateAgentPlan = async (opts: {
@@ -79,8 +91,9 @@ export const generateAgentPlan = async (opts: {
 	chatMessages: ChatMessage[];
 	threadId: string;
 	usageMeteringService?: UsageMeteringService;
+	onPlanStream?: (draftText: string) => void;
 }): Promise<PlanMessage | null> => {
-	const userTask = summarizeUserTask(opts.chatMessages);
+	const userTask = await opts.convertToLLMMessageService.buildUserTaskSummary(opts.chatMessages);
 	const { messages, separateSystemMessage } = opts.convertToLLMMessageService.prepareLLMSimpleMessages({
 		simpleMessages: [{ role: 'user', content: `User task:\n${userTask}\n\nList the steps you will take.` }],
 		systemMessage: PLAN_SYSTEM_MESSAGE,
@@ -102,7 +115,9 @@ export const generateAgentPlan = async (opts: {
 				modelSelectionOptions: opts.modelSelectionOptions,
 				overridesOfModel: planOverrides,
 				logging: { loggingName: 'Agent Plan' },
-				onText: () => { },
+				onText: ({ fullText: draft }) => {
+					opts.onPlanStream?.(draft);
+				},
 				onFinalMessage: ({ fullText: text, usage }) => {
 					if (usage && opts.usageMeteringService) {
 						opts.usageMeteringService.recordTurn({

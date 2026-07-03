@@ -4,6 +4,7 @@ import { MpsLogo } from '../../components/mps-logo';
 import { useKartonProcedure, useKartonState } from '../../hooks/use-karton';
 import { getAgentDisplayName } from '@shared/agent-display-name';
 import { isAgentRunning } from '../../lib/agent-status';
+import { resolvePendingApproval, hasInlineApprovalCard } from '../../lib/pending-approval-utils';
 import { mountForAgent } from '../../lib/workspace-utils';
 import { AgentDeliverySummaryCard, AgentIdleStatusBanner } from './agent-delivery-summary';
 import { ApprovalRequest } from './approval-request';
@@ -23,7 +24,9 @@ export function ChatPanel({ agentId }: { agentId: string }) {
 
   if (!agentState) return null;
 
-  const { thread, streamState, idleStatus, pendingApproval, delivery } = agentState;
+  const { thread, streamState, idleStatus, delivery } = agentState;
+  const approval = resolvePendingApproval(agentState);
+  const inlineApproval = hasInlineApprovalCard(agentState, approval);
   const isRunning = isAgentRunning(agentState);
   const workspaceMount = mountForAgent(agentState, workspaceMounts);
   const workspaceLabel =
@@ -42,10 +45,10 @@ export function ChatPanel({ agentId }: { agentId: string }) {
   }
 
   const handleApprove = () => {
-    if (pendingApproval) void agent.approveAction(agentId, pendingApproval.toolId);
+    if (approval) void agent.approveAction(agentId, approval.toolId);
   };
   const handleReject = () => {
-    if (pendingApproval) void agent.rejectAction(agentId, pendingApproval.toolId);
+    if (approval) void agent.rejectAction(agentId, approval.toolId);
   };
   const handleStop = () => void agent.cancelRun(agentId);
 
@@ -104,22 +107,26 @@ export function ChatPanel({ agentId }: { agentId: string }) {
               messageIdx={idx}
               allMessages={thread.messages}
               isStreamingMessage={idx === streamingAssistantIdx}
+              pendingApproval={approval}
             />
           ))}
 
-          {isRunning && (
+          {(isRunning || (approval && !inlineApproval)) && (
             <BackgroundActivityPanel
               streamState={streamState}
               idleStatus={idleStatus}
               onStop={handleStop}
+              pendingApproval={inlineApproval ? null : approval}
+              onApprove={!inlineApproval && approval ? handleApprove : undefined}
+              onReject={!inlineApproval && approval ? handleReject : undefined}
             />
           )}
 
-          {pendingApproval && (
+          {approval && !inlineApproval && (
             <ApprovalRequest
-              type={pendingApproval.type}
-              toolName={pendingApproval.toolName}
-              description={pendingApproval.description}
+              type={approval.type}
+              toolName={approval.toolName}
+              description={approval.description}
               onApprove={handleApprove}
               onReject={handleReject}
             />

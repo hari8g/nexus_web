@@ -21,6 +21,7 @@ out/
 
 # Electron / Forge
 apps/desktop/out/
+apps/desktop/packaging-resources/
 
 # Vite
 **/.vite/

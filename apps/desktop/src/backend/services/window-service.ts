@@ -175,6 +175,16 @@ export class WindowService {
     return result.filePaths[0] ?? null;
   }
 
+  async openJsonFilePicker(): Promise<string | null> {
+    const result = await dialog.showOpenDialog(this.window, {
+      properties: ['openFile'],
+      title: 'Import MCP Configuration',
+      filters: [{ name: 'JSON', extensions: ['json'] }],
+    });
+    if (result.canceled || result.filePaths.length === 0) return null;
+    return result.filePaths[0] ?? null;
+  }
+
   getBrowserWindow(): BrowserWindow {
     return this.window;
   }

@@ -45,7 +45,7 @@ export const ONBOARDING_FEATURES: OnboardingFeature[] = [
     id: 'commands',
     icon: Slash,
     title: '/ slash commands',
-    description: 'Use /plan and other commands to structure tasks without leaving the chat input.',
+    description: 'Use /doc, /md, /txt to export the last reply, or /plan to structure tasks.',
   },
   {
     id: 'preview',

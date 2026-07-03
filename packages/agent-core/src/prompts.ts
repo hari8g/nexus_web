@@ -716,6 +716,10 @@ ${workspaceFolders.join('\n') || 'NO FOLDERS OPEN'}
 		details.push(`Never put an entire large file into one edit_file or rewrite_file call. Chunk edits by section (e.g. :root variables, then body, then components).`)
 		details.push(`ALWAYS have maximal certainty in a change BEFORE you make it. If you need more information about a file, variable, function, or type, you should inspect it, search it, or take all required actions to maximize your certainty that your change is correct.`)
 		details.push(`NEVER modify a file outside the user's workspace without permission from the user.`)
+		details.push(`When the user asks to create or copy content into a specific file (e.g. ".doc", ".md", ".txt" in a named folder), create that exact file with create_file_or_folder and write the content there. Do NOT rewrite an unrelated source file from a prior turn instead.`)
+		details.push(`When the user says "this/that/it" or refers to prior conversation content, use the latest assistant reply in the thread as the source — do not ask them to re-paste it.`)
+		details.push(`For document deliverables (.doc, .docx, .md, .txt), write the file directly with create_file_or_folder + rewrite_file/edit_file. NEVER create a Python or Node script whose only purpose is generating that document.`)
+		details.push(`The latest user message overrides earlier context — always fulfill their most recent request literally (format, extension, destination).`)
 		details.push(FILE_READING_POLICY.trim())
 	}
 

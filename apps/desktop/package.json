@@ -14,12 +14,13 @@
     "dev:renderer": "vite --config vite.ui.config.ts",
     "dev:app": "NODE_ENV=development electron dist/backend/index.js",
     "predev:app": "node ../../scripts/ensure-electron-native.mjs",
+    "predev:full": "pnpm run build:deps",
     "dev:full": "concurrently -k -n main,renderer,app -c blue,green,magenta \"pnpm dev:main\" \"pnpm dev:renderer\" \"node scripts/wait-and-launch.mjs\"",
     "rebuild-native": "electron-rebuild -f -w better-sqlite3,node-pty",
     "build": "pnpm build:main && pnpm build:renderer",
     "build:main": "tsc -p tsconfig.backend.json",
     "build:renderer": "NODE_OPTIONS=--max-old-space-size=8192 vite build --config vite.ui.config.ts",
-    "build:deps": "pnpm --filter @nexus/shared-types --filter @nexus/karton --filter @nexus/waif --filter @nexus/llm-gateway --filter @nexus/agent-core --filter @nexus/attachment-processor --filter @nexus/meeting-agent build",
+    "build:deps": "pnpm --filter @nexus/shared-types --filter @nexus/karton --filter @nexus/waif --filter @nexus/llm-gateway --filter @nexus/agent-core --filter @nexus/attachment-processor --filter @nexus/meeting-agent --filter @nexus/mcp-os --filter @nexus/mcp-shell build",
     "generate:assets": "node scripts/generate-packaging-assets.mjs",
     "build:dmg-deps": "node scripts/build-dmg-deps.mjs",
     "prepackage": "pnpm run build:deps && pnpm run build && pnpm run generate:assets && node scripts/build-dmg-deps.mjs && node scripts/prepare-packaging.mjs && pnpm run rebuild-native",
@@ -31,6 +32,7 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
     "@monaco-editor/loader": "^1.7.0",
     "@monaco-editor/react": "^4.7.0",
     "@radix-ui/react-tooltip": "^1.2.7",

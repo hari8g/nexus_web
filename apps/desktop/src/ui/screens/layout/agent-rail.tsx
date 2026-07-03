@@ -37,6 +37,9 @@ export function AgentRail({ compact = false }: { compact?: boolean }) {
   const activeWorkspaceKey = useKartonState((s) => s.activeWorkspaceKey);
   const railNewAgentWorkspaceKey = useKartonState((s) => s.railNewAgentWorkspaceKey);
   const groupBy = useKartonState((s) => s.ui.agentRailGroupBy);
+  const filterAgentsByActiveWorkspace = useKartonState(
+    (s) => s.ui.filterAgentsByActiveWorkspace,
+  );
   const [filterKey, setFilterKey] = useState<string | 'all'>(() =>
     activeWorkspaceKey && workspaceMounts.some((m) => m.key === activeWorkspaceKey)
       ? activeWorkspaceKey
@@ -56,6 +59,16 @@ export function AgentRail({ compact = false }: { compact?: boolean }) {
       setFilterKey('all');
     }
   }, [filterKey, workspaceMounts]);
+
+  useEffect(() => {
+    if (
+      filterAgentsByActiveWorkspace &&
+      activeWorkspaceKey &&
+      workspaceMounts.some((m) => m.key === activeWorkspaceKey)
+    ) {
+      setFilterKey(activeWorkspaceKey);
+    }
+  }, [filterAgentsByActiveWorkspace, activeWorkspaceKey, workspaceMounts]);
 
   const hasWorkspace = workspaceMounts.length > 0;
 

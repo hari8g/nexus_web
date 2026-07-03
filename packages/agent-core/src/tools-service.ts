@@ -711,9 +711,7 @@ export class ToolsService {
 					await mkdir(path.dirname(filePath), { recursive: true });
 					await writeFile(filePath, '', 'utf8');
 				}
-				if (!isFolder) {
-					this.notifyFileChanged(filePath, 'create');
-				}
+				this.notifyFileChanged(filePath, 'create');
 				return { result: {} };
 			},
 

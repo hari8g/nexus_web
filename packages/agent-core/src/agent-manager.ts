@@ -1,5 +1,5 @@
 import { AgentLoop, type AgentStreamState } from './agent-loop.js';
-import type { NexusSettingsState, ChatThread, AgentDeliverySummary, WorkspaceProfile } from '@nexus/shared-types';
+import type { NexusSettingsState, ChatThread, AgentDeliverySummary, WorkspaceProfile, RawMCPToolCall, InternalToolInfo, McpTrustLevel } from '@nexus/shared-types';
 import type { LLMGateway } from '@nexus/llm-gateway';
 import type { RiafService } from '@nexus/waif';
 import path from 'path';
@@ -33,6 +33,7 @@ export type AgentStateSnapshot = {
 export type AgentManagerCallbacks = {
   onAgentStateChange: (agentId: string, snapshot: AgentStateSnapshot) => void;
   onAgentDeliveryChange?: (agentId: string, delivery: AgentDeliverySummary | null) => void;
+  onTurnComplete?: (agentId: string, thread: ChatThread) => void;
   onFileChanged?: (
     filePath: string,
     changeType: 'edit' | 'create' | 'delete',
@@ -62,6 +63,26 @@ export class AgentManager {
   private previewAdapter?: WorkspacePreviewAdapter;
   private terminalAdapter?: PtyRestartAdapter;
   private onDeliveryNotify?: AgentDeliveryDeps['onNotify'];
+  private getMcpTools?: () => InternalToolInfo[];
+  private mcpToolCaller?: (
+    namespacedName: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+    agentId?: string,
+  ) => Promise<RawMCPToolCall>;
+  private getMcpToolMeta?: (namespacedName: string) => {
+    serverName: string;
+    serverId: string;
+    readOnlyHint?: boolean;
+    trustLevel?: McpTrustLevel;
+  } | null;
+  private onMcpCallRejected?: (details: {
+    serverId: string;
+    serverName: string;
+    toolName: string;
+    args: Record<string, unknown>;
+    agentId: string;
+  }) => void;
 
   constructor(opts: {
     llmGateway: LLMGateway;
@@ -73,6 +94,26 @@ export class AgentManager {
     previewAdapter?: WorkspacePreviewAdapter;
     terminalAdapter?: PtyRestartAdapter;
     onDeliveryNotify?: AgentDeliveryDeps['onNotify'];
+    getMcpTools?: () => InternalToolInfo[];
+    mcpToolCaller?: (
+      namespacedName: string,
+      args: Record<string, unknown>,
+      signal?: AbortSignal,
+      agentId?: string,
+    ) => Promise<RawMCPToolCall>;
+    getMcpToolMeta?: (namespacedName: string) => {
+      serverName: string;
+      serverId: string;
+      readOnlyHint?: boolean;
+      trustLevel?: McpTrustLevel;
+    } | null;
+    onMcpCallRejected?: (details: {
+      serverId: string;
+      serverName: string;
+      toolName: string;
+      args: Record<string, unknown>;
+      agentId: string;
+    }) => void;
   }) {
     this.llmGateway = opts.llmGateway;
     this.riafService = opts.riafService;
@@ -83,9 +124,13 @@ export class AgentManager {
     this.previewAdapter = opts.previewAdapter;
     this.terminalAdapter = opts.terminalAdapter;
     this.onDeliveryNotify = opts.onDeliveryNotify;
+    this.getMcpTools = opts.getMcpTools;
+    this.mcpToolCaller = opts.mcpToolCaller;
+    this.getMcpToolMeta = opts.getMcpToolMeta;
+    this.onMcpCallRejected = opts.onMcpCallRejected;
   }
 
-  createAgent(opts: { workspaceRoots: string[] }): string {
+  createAgent(opts: { workspaceRoots: string[]; thread?: ChatThread }): string {
     const workspaceRoots = opts.workspaceRoots.map((p) => path.resolve(p));
     const directoryStrService = new DirectoryStrService(workspaceRoots);
     const toolsService = new ToolsService({
@@ -101,8 +146,13 @@ export class AgentManager {
       riafService: this.riafService,
       directoryStrService,
       getWorkspaceRoots: () => workspaceRoots,
+      getMcpTools: () => this.getMcpTools?.() ?? [],
     });
-    const llmAdapter = createLlmMessageAdapter(this.llmGateway, () => this.settings.settingsOfProvider);
+    const llmAdapter = createLlmMessageAdapter(
+      this.llmGateway,
+      () => this.settings.settingsOfProvider,
+      () => this.getMcpTools?.() ?? [],
+    );
 
     const runtime: Partial<AgentRuntime> = {
       workspaceRoots,
@@ -128,6 +178,8 @@ export class AgentManager {
     });
 
     const agent = new AgentLoop({
+      id: opts.thread?.id,
+      thread: opts.thread,
       settings: this.settings,
       llmGateway: this.llmGateway,
       toolsService,
@@ -136,6 +188,10 @@ export class AgentManager {
       riafService: this.riafService,
       usageMetering: this.usageMetering,
       deliveryService,
+      mcpToolCaller: this.mcpToolCaller,
+      getMcpToolMeta: this.getMcpToolMeta,
+      getMcpTools: () => this.getMcpTools?.() ?? [],
+      onMcpCallRejected: this.onMcpCallRejected,
       callbacks: {
         onStateChange: (thread) => {
           const rt = this.agents.get(agent.id);
@@ -145,7 +201,10 @@ export class AgentManager {
           const rt = this.agents.get(agent.id);
           if (rt) {
             rt.streamState = state;
-            if (state.type !== 'awaiting_user') {
+            // Idle is used for progress labels mid-run — do not clear a pending approval.
+            if (state.type === 'tool' || state.type === 'llm') {
+              rt.pendingApproval = null;
+            } else if (state.type !== 'awaiting_user' && state.type !== 'idle') {
               rt.pendingApproval = null;
             }
             this._notify(agent.id, rt, agent.currentThread);
@@ -168,11 +227,14 @@ export class AgentManager {
           const rt = this.agents.get(agent.id);
           if (rt) this._notify(agent.id, rt, agent.currentThread);
         },
-        onApprovalRequired: async (toolName, toolId, description) => {
+        onTurnComplete: (thread) => {
+          this.callbacks.onTurnComplete?.(agent.id, thread);
+        },
+        onApprovalRequired: async (toolName, toolId, description, approvalType) => {
           const rt = this.agents.get(agent.id);
           if (rt) {
             rt.pendingApproval = { toolName, toolId, description };
-            rt.streamState = { type: 'awaiting_user', approvalType: 'edits' };
+            rt.streamState = { type: 'awaiting_user', approvalType };
             this._notify(agent.id, rt, agent.currentThread);
           }
         },
@@ -264,14 +326,39 @@ export class AgentManager {
     };
   }
 
-  clearDeliveryPendingDiffs(agentId: string): void {
+  clearDeliveryPendingDiffs(agentId: string, filePath?: string): void {
     const rt = this.agents.get(agentId);
     if (!rt) return;
-    rt.deliveryService.setPendingDiffs(rt.loop.currentThread.id, 0, []);
+    rt.deliveryService.clearPendingDiffs(rt.loop.currentThread.id, filePath);
   }
 
   getAgent(id: string): AgentLoop | undefined {
     return this.agents.get(id)?.loop;
+  }
+
+  async compactThreadIfNeeded(
+    agentId: string,
+    opts: {
+      enabled: boolean;
+      contextWindow: number;
+      summarize: (prompt: string) => Promise<string>;
+    },
+  ): Promise<boolean> {
+    const loop = this.getAgent(agentId);
+    if (!loop) return false;
+    const didCompact = await loop.compactHistoryIfNeeded(opts);
+    if (didCompact) {
+      const rt = this.agents.get(agentId);
+      if (rt) this._notify(agentId, rt, loop.currentThread);
+    }
+    return didCompact;
+  }
+
+  async resumeAfterModeEscalation(agentId: string): Promise<void> {
+    const rt = this.agents.get(agentId);
+    if (!rt) throw new Error(`Agent ${agentId} not found`);
+    await rt.loop.resumeAfterModeEscalation();
+    this._notify(agentId, rt, rt.loop.currentThread);
   }
 
   deleteAgent(id: string): void {

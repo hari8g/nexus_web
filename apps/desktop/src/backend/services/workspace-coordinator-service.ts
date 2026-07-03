@@ -44,10 +44,13 @@ export class WorkspaceCoordinatorService {
 
     this.kartonService.setState((draft) => {
       draft.activeWorkspaceKey = mountKey;
+      draft.railNewAgentWorkspaceKey = mountKey;
+      draft.ui.filterAgentsByActiveWorkspace = true;
     });
+    this.agentManagerService.syncActiveAgentToWorkspace(normalized);
 
     if (opts.createAgent) {
-      const agentId = this.agentManagerService.createAgent({ workspacePaths: [normalized] });
+      const agentId = this.agentManagerService.ensureAgentForWorkspace([normalized]);
       await this.fileSystemService.mountWorkspace(normalized, agentId);
       return { mountKey, agentId };
     }
@@ -66,17 +69,20 @@ export class WorkspaceCoordinatorService {
     if (!picked) return { mountKey: null, agentId: null };
     const result = await this.connect({
       rootPath: picked,
-      createAgent: opts?.createAgent ?? true,
+      createAgent: opts?.createAgent ?? false,
     });
     return result;
   }
 
   selectActive(mountKey: string): void {
-    const exists = this.kartonService.state.workspaceMounts.some((m) => m.key === mountKey);
-    if (!exists) return;
+    const mount = this.kartonService.state.workspaceMounts.find((m) => m.key === mountKey);
+    if (!mount) return;
     this.kartonService.setState((draft) => {
       draft.activeWorkspaceKey = mountKey;
+      draft.railNewAgentWorkspaceKey = mountKey;
+      draft.ui.filterAgentsByActiveWorkspace = true;
     });
+    this.agentManagerService.syncActiveAgentToWorkspace(mount.rootPath);
   }
 
   disconnect(mountKey: string): void {

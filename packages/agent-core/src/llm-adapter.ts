@@ -1,6 +1,7 @@
 import type { LLMGateway, SendChatParams } from '@nexus/llm-gateway';
 import type {
   ChatMode,
+  InternalToolInfo,
   LLMChatMessage,
   ModelSelection,
   ModelSelectionOptions,
@@ -36,6 +37,7 @@ export type LlmMessageAdapter = {
 export const createLlmMessageAdapter = (
   gateway: LLMGateway,
   getSettingsOfProvider: () => SendChatParams['settingsOfProvider'],
+  getMcpTools?: () => InternalToolInfo[],
 ): LlmMessageAdapter => {
   return {
     sendLLMMessage(params) {
@@ -54,7 +56,8 @@ export const createLlmMessageAdapter = (
         settingsOfProvider: getSettingsOfProvider(),
         modelSelectionOptions: params.modelSelectionOptions,
         overridesOfModel: params.overridesOfModel,
-        onText: (text) => params.onText({ fullText: text, fullReasoning: '', toolCall: undefined }),
+        mcpTools: getMcpTools?.(),
+        onText: (payload) => params.onText(payload),
         onFinalMessage: (p) =>
           params.onFinalMessage({
             fullText: p.fullText,

@@ -40,6 +40,10 @@ const config: ForgeConfig = {
       /^\/vite\.ui\.config\.ts$/,
       /^\/tsconfig.*\.json$/,
     ],
+    extraResource: [
+      path.join(__dirname, 'packaging-resources/mcp-os'),
+      path.join(__dirname, 'packaging-resources/mcp-shell'),
+    ].filter((resourcePath) => existsSync(resourcePath)),
   },
   rebuildConfig: {},
   makers: [

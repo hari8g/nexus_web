@@ -16,7 +16,11 @@ import type {
 import { displayInfoOfProviderName } from '@nexus/shared-types';
 import { sendLLMMessageToProviderImplementation } from './provider-impl.js';
 
-export type OnText = (text: string) => void;
+export type OnText = (params: {
+  fullText: string;
+  fullReasoning: string;
+  toolCall?: import('@nexus/shared-types').RawToolCallObj;
+}) => void;
 export type OnFinalMessage = (params: {
   fullText: string;
   fullReasoning: string;
@@ -52,7 +56,8 @@ export class LLMGateway {
   private activeAbort = new Map<string, () => void>();
 
   async sendChat(requestId: string, params: SendChatParams): Promise<void> {
-    const onText: SharedOnText = ({ fullText }) => params.onText(fullText);
+    const onText: SharedOnText = ({ fullText, fullReasoning, toolCall }) =>
+      params.onText({ fullText, fullReasoning, toolCall });
     const onFinalMessage: SharedOnFinalMessage = (p) => params.onFinalMessage({
       fullText: p.fullText,
       fullReasoning: p.fullReasoning,

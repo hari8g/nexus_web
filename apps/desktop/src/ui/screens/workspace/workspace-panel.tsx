@@ -122,7 +122,7 @@ export function WorkspacePanel({ compact = false }: { compact?: boolean }) {
             <button
               type="button"
               title="Add project folder"
-              onClick={() => void workspace.connectFromPicker({ createAgent: true })}
+              onClick={() => void workspace.connectFromPicker({ createAgent: false })}
               className={cn(
                 'nexus-nav-item text-fg-tertiary hover:text-fg-primary',
                 !showLabels && 'justify-center px-2',

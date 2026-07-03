@@ -1,7 +1,10 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { FileTreeNode as FileTreeNodeType, NexusAppState, WorkspaceMount } from '@nexus/shared-types';
 import { ChevronDown, ChevronRight, FolderOpen, RefreshCw, Unplug } from 'lucide-react';
 import { useKartonConnected, useKartonProcedure, useKartonState } from '../../hooks/use-karton';
+import { useNexusEventListeners } from '../../hooks/use-nexus-events';
+import { dispatchFileHighlight, dispatchFileTreeReload } from '../../lib/file-tree-events';
+import { normalizeFilePath } from '../../lib/path-utils';
 import { Button } from '../../components/ui/button';
 import { Spinner } from '../../components/ui/spinner';
 import { FileTreeNode } from './file-tree-node';
@@ -12,7 +15,6 @@ function getMountNodes(
 ): FileTreeNodeType[] {
   const value = fileTree[key];
   if (Array.isArray(value)) return value;
-  // Legacy / malformed state — treat a single node as one entry.
   if (value && typeof value === 'object' && 'path' in value) {
     return [value as FileTreeNodeType];
   }
@@ -23,9 +25,42 @@ export function FileTreePanel() {
   const connected = useKartonConnected();
   const workspaceMounts = useKartonState((s) => s.workspaceMounts);
   const fileTree = useKartonState((s) => s.fileTree);
-  const { fileSystem, workspace } = useKartonProcedure();
+  const { workspace } = useKartonProcedure();
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [highlightPath, setHighlightPath] = useState<string | null>(null);
+
+  useNexusEventListeners({
+    onFileChanged: (detail) => {
+      const normalized = normalizeFilePath(detail.filePath);
+      const mount = workspaceMounts.find((m) => {
+        const root = normalizeFilePath(m.rootPath);
+        return normalized === root || normalized.startsWith(`${root}/`);
+      });
+      if (mount) {
+        void workspace.refreshTree(mount.key);
+      }
+      dispatchFileTreeReload(detail.filePath);
+      if (detail.changeType === 'create') {
+        setHighlightPath(detail.filePath);
+      }
+    },
+  });
+
+  useEffect(() => {
+    if (!highlightPath) return;
+    const timer = setTimeout(() => setHighlightPath(null), 2500);
+    return () => clearTimeout(timer);
+  }, [highlightPath]);
+
+  useEffect(() => {
+    const onHighlight = (e: Event) => {
+      const detail = (e as CustomEvent<{ filePath: string }>).detail;
+      if (detail?.filePath) setHighlightPath(detail.filePath);
+    };
+    window.addEventListener('nexus:file-highlight', onHighlight);
+    return () => window.removeEventListener('nexus:file-highlight', onHighlight);
+  }, []);
 
   const handleAddWorkspace = async () => {
     if (!connected) {
@@ -49,20 +84,6 @@ export function FileTreePanel() {
 
   const handleRefresh = async (mountKey: string) => {
     await workspace.refreshTree(mountKey);
-  };
-
-  const handleNewFile = async (mount: WorkspaceMount) => {
-    const name = window.prompt('New file name');
-    if (!name) return;
-    await fileSystem.createEntry(`${mount.rootPath}/${name}`, false);
-    await workspace.refreshTree(mount.key);
-  };
-
-  const handleNewFolder = async (mount: WorkspaceMount) => {
-    const name = window.prompt('New folder name');
-    if (!name) return;
-    await fileSystem.createEntry(`${mount.rootPath}/${name}`, true);
-    await workspace.refreshTree(mount.key);
   };
 
   const handleDisconnect = async (mount: WorkspaceMount) => {
@@ -113,10 +134,8 @@ export function FileTreePanel() {
                 key={mount.key}
                 mount={mount}
                 nodes={nodes}
+                highlightPath={highlightPath}
                 onRefresh={() => void handleRefresh(mount.key)}
-                onNewFile={() => void handleNewFile(mount)}
-                onNewFolder={() => void handleNewFolder(mount)}
-                onDisconnect={() => void handleDisconnect(mount)}
               />
             );
           })}
@@ -129,19 +148,21 @@ export function FileTreePanel() {
 function WorkspaceTree({
   mount,
   nodes,
+  highlightPath,
   onRefresh,
-  onNewFile,
-  onNewFolder,
-  onDisconnect,
 }: {
   mount: WorkspaceMount;
   nodes: FileTreeNodeType[];
+  highlightPath: string | null;
   onRefresh: () => void;
-  onNewFile: () => void;
-  onNewFolder: () => void;
-  onDisconnect: () => void;
 }) {
+  const { workspace } = useKartonProcedure();
   const [expanded, setExpanded] = useState(true);
+
+  const refreshTree = useCallback(async () => {
+    await workspace.refreshTree(mount.key);
+    onRefresh();
+  }, [mount.key, onRefresh, workspace]);
 
   return (
     <div className="border-b border-border-subtle/50 last:border-b-0">
@@ -161,7 +182,7 @@ function WorkspaceTree({
         </button>
         <button
           type="button"
-          onClick={onRefresh}
+          onClick={() => void refreshTree()}
           className="rounded p-1 text-fg-tertiary hover:bg-bg-overlay hover:text-fg-primary"
           title="Refresh"
         >
@@ -169,7 +190,7 @@ function WorkspaceTree({
         </button>
         <button
           type="button"
-          onClick={onDisconnect}
+          onClick={() => void workspace.disconnect(mount.key)}
           className="rounded p-1 text-fg-tertiary hover:bg-bg-overlay hover:text-nexus-red"
           title={`Disconnect ${mount.displayName}`}
         >
@@ -179,26 +200,20 @@ function WorkspaceTree({
 
       {expanded && (
         <>
-          <div className="flex gap-1 px-2 pb-1">
-            <button
-              type="button"
-              onClick={onNewFile}
-              className="text-[10px] text-fg-tertiary hover:text-fg-secondary"
-            >
-              + file
-            </button>
-            <button
-              type="button"
-              onClick={onNewFolder}
-              className="text-[10px] text-fg-tertiary hover:text-fg-secondary"
-            >
-              + folder
-            </button>
-          </div>
           {nodes.length === 0 ? (
             <p className="px-3 pb-2 text-[11px] text-fg-tertiary">Empty folder or load failed.</p>
           ) : (
-            nodes.map((node) => <FileTreeNode key={node.path} node={node} depth={0} />)
+            nodes.map((node) => (
+              <FileTreeNode
+                key={node.path}
+                node={node}
+                depth={0}
+                mountKey={mount.key}
+                mountRoot={mount.rootPath}
+                onRefreshTree={refreshTree}
+                highlightPath={highlightPath}
+              />
+            ))
           )}
         </>
       )}

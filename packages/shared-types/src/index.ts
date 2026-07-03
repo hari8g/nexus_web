@@ -9,3 +9,6 @@ export * from './workspace-types.js';
 export * from './attachment-types.js';
 export * from './meeting-types.js';
 export * from './nexus-types.js';
+export * from './mcp-types.js';
+export * from './thread-serialization.js';
+export * from './approval-format.js';

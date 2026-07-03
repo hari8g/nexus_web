@@ -1,6 +1,7 @@
 import {
   Code2,
   FolderTree,
+  GitCompareArrows,
   Globe,
   PanelRightClose,
   TerminalSquare,
@@ -71,8 +72,10 @@ function ClosablePaneTab({
 
 export function ContentPaneChrome({
   onOpenDevTools,
+  onOpenReviewChanges,
 }: {
   onOpenDevTools?: () => void;
+  onOpenReviewChanges?: () => void;
 }) {
   const {
     browserPaneOpen,
@@ -99,6 +102,7 @@ export function ContentPaneChrome({
   const delivery = useKartonState((s) =>
     activeAgentId ? s.agents[activeAgentId]?.delivery : null,
   );
+  const pendingDiffCount = delivery?.pendingDiffCount ?? 0;
   const terminals = useKartonState((s) => s.terminals);
 
   const previewActive = focusedPane === 'browser' && browserPaneOpen;
@@ -215,6 +219,19 @@ export function ContentPaneChrome({
       </div>
 
       <div className="flex shrink-0 items-center gap-0.5 border-l border-border-subtle px-1.5" data-tour="content-tools">
+        {pendingDiffCount > 0 && onOpenReviewChanges && (
+          <button
+            type="button"
+            title="Review agent file changes"
+            className="relative rounded-md p-1.5 text-fg-tertiary transition-colors hover:bg-bg-surface hover:text-fg-secondary"
+            onClick={onOpenReviewChanges}
+          >
+            <GitCompareArrows size={15} />
+            <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-nexus-amber px-1 text-[9px] font-bold text-bg-base">
+              {pendingDiffCount}
+            </span>
+          </button>
+        )}
         {previewActive && (
           <button
             type="button"

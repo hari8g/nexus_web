@@ -7,10 +7,12 @@ export function EmptyChatState({
   hasWorkspace,
   workspaceName,
   onConnectWorkspace,
+  resumedConversationCount = 0,
 }: {
   hasWorkspace: boolean;
   workspaceName?: string | null;
   onConnectWorkspace: () => void;
+  resumedConversationCount?: number;
 }) {
   if (!hasWorkspace) {
     return (
@@ -97,6 +99,16 @@ export function EmptyChatState({
         <p className="text-[11px] font-medium uppercase tracking-[0.18em] text-fg-tertiary">
           {workspaceName ? `Workspace · ${workspaceName}` : 'Workspace connected'}
         </p>
+        {resumedConversationCount > 0 ? (
+          <div className="mt-4 w-full rounded-xl border border-nexus-blue/20 bg-nexus-blue/5 px-4 py-3 text-left">
+            <p className="text-sm font-medium text-fg-primary">Welcome back</p>
+            <p className="mt-1 text-[12px] leading-relaxed text-fg-secondary">
+              You have {resumedConversationCount} ongoing conversation
+              {resumedConversationCount === 1 ? '' : 's'} in the left rail — select one to continue
+              where you left off.
+            </p>
+          </div>
+        ) : null}
         <h2 className="mt-2 text-xl font-medium tracking-tight text-fg-primary">
           Ready when you are
         </h2>

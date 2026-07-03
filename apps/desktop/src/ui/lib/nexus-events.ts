@@ -45,6 +45,14 @@ export type NexusPreviewOpenDetail = {
   url: string;
 };
 
+export type NexusFileHighlightDetail = {
+  filePath: string;
+};
+
+export type NexusFileTreeReloadDetail = {
+  dirPath: string;
+};
+
 export const NEXUS_EVENTS = {
   llmText: 'nexus:llm-text',
   llmFinal: 'nexus:llm-final',
@@ -53,6 +61,8 @@ export const NEXUS_EVENTS = {
   terminalData: 'nexus:terminal-data',
   terminalExit: 'nexus:terminal-exit',
   fileChanged: 'nexus:file-changed',
+  fileHighlight: 'nexus:file-highlight',
+  fileTreeReload: 'nexus:file-tree-reload',
   saveFile: 'nexus:save-file',
   previewOpen: 'nexus:preview-open',
   previewReload: 'nexus:preview-reload',

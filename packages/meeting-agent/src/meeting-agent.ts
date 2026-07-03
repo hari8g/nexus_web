@@ -175,7 +175,7 @@ If it had more, consolidate similar ones or pick the 7 most impactful.
         providerName: this.providerName as import('@nexus/shared-types').ProviderName,
         settingsOfProvider: this.settingsOfProvider as import('@nexus/shared-types').SettingsOfProvider,
         modelName: this.modelName,
-        onText: (text) => { fullText = text; },
+        onText: ({ fullText: chunk }) => { fullText = chunk; },
         onFinalMessage: () => { resolve(fullText); },
         onError: (err) => { reject(new Error(err.message)); },
       });

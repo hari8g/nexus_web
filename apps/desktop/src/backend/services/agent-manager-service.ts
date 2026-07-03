@@ -1,7 +1,14 @@
-import { AgentManager, workspaceNeedsInstall } from '@nexus/agent-core';
+import { AgentManager, workspaceNeedsInstall, buildAutoContext } from '@nexus/agent-core';
+import {
+  approvalTypeForToolName,
+  findPendingToolRequest,
+  formatToolApprovalDescription,
+} from '@nexus/shared-types';
+import { getModelCapabilities } from '@nexus/llm-gateway';
 import path from 'path';
 import { randomUUID } from 'node:crypto';
 import type {
+  AgentInstanceState,
   ChatMode,
   ContextAgent,
   ModelSelection,
@@ -13,17 +20,22 @@ import type {
   WorkspacePreviewBootstrapState,
 } from '@nexus/shared-types';
 import type { KartonService } from './karton-service.js';
+import type { McpClientService } from './mcp-client-service.js';
+import type { ThreadPersistenceService } from './thread-persistence-service.js';
+import { mcpToolDefToInternalToolInfo } from './mcp-tool-utils.js';
 import type { LLMGatewayService } from './llm-gateway-service.js';
 import type { RiafManagerService } from './riaf-manager-service.js';
 import type { SettingsService } from './settings-service.js';
 import type { TerminalService } from './terminal-service.js';
 import type { WorkspacePreviewService } from './workspace-preview-service.js';
+import type { WorkspaceMemoryBackendService } from './workspace-memory-backend-service.js';
 import { deriveStableAgentDisplayName } from '../../shared/agent-display-name.js';
 
 export class AgentManagerService {
   private manager: AgentManager;
   private kartonService: KartonService;
   private settingsService: SettingsService;
+  private llmGatewayService: LLMGatewayService;
   private contextAgents = new Map<string, ContextAgent>();
   private onMessageSent?: (
     agentId: string,
@@ -32,6 +44,12 @@ export class AgentManagerService {
     filesAccessed: string[],
   ) => void;
   private getRulesBlock?: (workspacePath: string) => string;
+  private mcpClientService?: McpClientService;
+  private threadPersistence?: ThreadPersistenceService;
+  private workspaceMemoryService?: WorkspaceMemoryBackendService;
+  private riafManagerService?: RiafManagerService;
+  /** Agents restored at boot with messages not yet loaded from SQLite. */
+  private lazyMessageCounts = new Map<string, number>();
 
   constructor(opts: {
     llmGatewayService: LLMGatewayService;
@@ -47,11 +65,19 @@ export class AgentManagerService {
       filesAccessed: string[],
     ) => void;
     getRulesBlock?: (workspacePath: string) => string;
+    mcpClientService?: McpClientService;
+    threadPersistence?: ThreadPersistenceService;
+    workspaceMemoryService?: WorkspaceMemoryBackendService;
   }) {
     this.kartonService = opts.kartonService;
     this.settingsService = opts.settingsService;
+    this.llmGatewayService = opts.llmGatewayService;
     this.onMessageSent = opts.onMessageSent;
     this.getRulesBlock = opts.getRulesBlock;
+    this.mcpClientService = opts.mcpClientService;
+    this.threadPersistence = opts.threadPersistence;
+    this.workspaceMemoryService = opts.workspaceMemoryService;
+    this.riafManagerService = opts.riafManagerService;
 
     const previewService = opts.previewService;
     const terminalService = opts.terminalService;
@@ -107,13 +133,42 @@ export class AgentManagerService {
           });
         });
       },
+      getMcpTools: () =>
+        (this.mcpClientService?.getEnabledTools() ?? []).map(mcpToolDefToInternalToolInfo),
+      mcpToolCaller: (namespacedName, args, signal, agentId) => {
+        if (!this.mcpClientService) {
+          return Promise.resolve({
+            event: 'error' as const,
+            toolName: namespacedName,
+            text: 'MCP client is not initialized.',
+          });
+        }
+        return this.mcpClientService.callTool(namespacedName, args, signal, { agentId });
+      },
+      getMcpToolMeta: (namespacedName) => {
+        const tool = this.mcpClientService?.getToolDef(namespacedName);
+        if (!tool) return null;
+        const serverConfig = this.mcpClientService?.getServerConfig(tool.serverId);
+        return {
+          serverName: tool.serverName,
+          serverId: tool.serverId,
+          readOnlyHint: tool.readOnlyHint,
+          trustLevel: serverConfig?.trustLevel ?? 'always_ask',
+        };
+      },
+      onMcpCallRejected: (details) => {
+        this.mcpClientService?.logRejectedCall(details);
+      },
       callbacks: {
         onAgentStateChange: (agentId, snapshot) => {
           this.kartonService.setState((draft) => {
             const existing = draft.agents[agentId];
             const pendingApproval = snapshot.pendingApproval
               ? {
-                  type: 'edits' as const,
+                  type:
+                    snapshot.streamState.type === 'awaiting_user'
+                      ? snapshot.streamState.approvalType
+                      : ('edits' as const),
                   toolId: snapshot.pendingApproval.toolId,
                   toolName: snapshot.pendingApproval.toolName,
                   description: snapshot.pendingApproval.description,
@@ -178,16 +233,208 @@ export class AgentManagerService {
             .onFileChanged('ui-main', filePath, changeType, beforeContent)
             .catch(() => {});
         },
+        onTurnComplete: (agentId, thread) => {
+          this.persistAgentThread(agentId, thread);
+        },
       },
+    });
+  }
+
+  hydrateThreadsFromDisk(): number {
+    if (!this.threadPersistence) return 0;
+    const summaries = this.threadPersistence.listThreadSummaries(50);
+    let hydrated = 0;
+    for (const summary of summaries) {
+      if (this.kartonService.state.agents[summary.agentId]) continue;
+      this.createAgent({
+        workspacePaths: summary.workspacePaths,
+        chatMode: summary.chatMode,
+        select: false,
+        thread: {
+          id: summary.id,
+          displayName: summary.displayName,
+          messages: [],
+          createdAt: summary.createdAt,
+          updatedAt: summary.updatedAt,
+        },
+      });
+      if (summary.messageCount > 0) {
+        this.lazyMessageCounts.set(summary.agentId, summary.messageCount);
+      }
+      hydrated += 1;
+    }
+    if (hydrated > 0) {
+      const mostRecent = summaries[0];
+      this.kartonService.setState((draft) => {
+        draft.ui = { ...draft.ui, hydratedThreadCount: hydrated };
+        if (!draft.activeAgentId && mostRecent) {
+          draft.activeAgentId = mostRecent.agentId;
+        }
+      });
+      if (mostRecent && this.kartonService.state.activeAgentId === mostRecent.agentId) {
+        this.ensureThreadLoaded(mostRecent.agentId);
+      }
+    }
+    return hydrated;
+  }
+
+  /** Remove duplicate empty agents per workspace left from older connect flows. */
+  dedupeEmptyAgents(): number {
+    const emptyByWorkspace = new Map<string, string[]>();
+
+    for (const [id, agent] of Object.entries(this.kartonService.state.agents)) {
+      if (!this.isEmptyReusableAgent(id, agent)) continue;
+      const root = agent.mountedWorkspacePaths[0]
+        ? path.resolve(agent.mountedWorkspacePaths[0])
+        : '__none__';
+      const ids = emptyByWorkspace.get(root) ?? [];
+      ids.push(id);
+      emptyByWorkspace.set(root, ids);
+    }
+
+    let removed = 0;
+    for (const ids of emptyByWorkspace.values()) {
+      if (ids.length <= 1) continue;
+      const sorted = [...ids].sort((a, b) => {
+        const ua = this.kartonService.state.agents[a]?.thread.updatedAt ?? 0;
+        const ub = this.kartonService.state.agents[b]?.thread.updatedAt ?? 0;
+        return ub - ua;
+      });
+      for (const id of sorted.slice(1)) {
+        this.deleteAgent(id);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  private isEmptyReusableAgent(agentId: string, agent: AgentInstanceState): boolean {
+    if (this.lazyMessageCounts.get(agentId)) return false;
+    if (agent.thread.messages.length > 0) return false;
+    if (agent.streamState.type !== 'idle') return false;
+    if (agent.pendingApproval) return false;
+    if (agent.displayName || agent.thread.displayName) return false;
+    if (
+      deriveStableAgentDisplayName({
+        displayName: agent.displayName,
+        threadDisplayName: agent.thread.displayName,
+        messages: agent.thread.messages,
+        idleStatus: agent.idleStatus,
+        streamState: agent.streamState,
+      })
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private findReusableEmptyAgentForWorkspace(rootPath: string | null): string | null {
+    const normalized = rootPath ? path.resolve(rootPath) : null;
+    let best: { id: string; updatedAt: number } | null = null;
+
+    for (const [id, agent] of Object.entries(this.kartonService.state.agents)) {
+      if (!this.isEmptyReusableAgent(id, agent)) continue;
+      const agentRoot = agent.mountedWorkspacePaths[0]
+        ? path.resolve(agent.mountedWorkspacePaths[0])
+        : null;
+      if (normalized) {
+        if (agentRoot !== normalized) continue;
+      } else if (agentRoot) {
+        continue;
+      }
+
+      const updatedAt = agent.thread.updatedAt ?? 0;
+      if (!best || updatedAt > best.updatedAt) {
+        best = { id, updatedAt };
+      }
+    }
+
+    return best?.id ?? null;
+  }
+
+  private persistAgentThread(agentId: string, thread: import('@nexus/shared-types').ChatThread): void {
+    if (!this.threadPersistence) return;
+    const agent = this.kartonService.state.agents[agentId];
+    if (!agent) return;
+    this.threadPersistence.scheduleSave(agentId, () =>
+      this.threadPersistence!.buildRecord(
+        agentId,
+        thread,
+        agent.mountedWorkspacePaths,
+        agent.chatMode,
+      ),
+    );
+  }
+
+  private flushAgentThread(agentId: string): void {
+    if (!this.threadPersistence) return;
+    const loop = this.manager.getAgent(agentId);
+    const agent = this.kartonService.state.agents[agentId];
+    if (!loop || !agent) return;
+    this.threadPersistence.flushAgent(agentId, () =>
+      this.threadPersistence!.buildRecord(
+        agentId,
+        loop.currentThread,
+        agent.mountedWorkspacePaths,
+        agent.chatMode,
+      ),
+    );
+  }
+
+  private ensureThreadLoaded(agentId: string): void {
+    const pendingCount = this.lazyMessageCounts.get(agentId);
+    if (!pendingCount) return;
+
+    const loop = this.manager.getAgent(agentId);
+    if (!loop) return;
+
+    const loaded = this.threadPersistence?.loadThread(agentId);
+    if (!loaded) {
+      this.lazyMessageCounts.delete(agentId);
+      return;
+    }
+
+    loop.replaceThread(loaded);
+    this.lazyMessageCounts.delete(agentId);
+    this.kartonService.setState((draft) => {
+      const agent = draft.agents[agentId];
+      if (!agent) return;
+      agent.thread = loaded;
+      if (loaded.displayName) {
+        agent.displayName = loaded.displayName;
+        agent.thread.displayName = loaded.displayName;
+      }
+
+      const pendingTool = findPendingToolRequest(loaded.messages);
+      if (pendingTool) {
+        const params = (
+          'params' in pendingTool && pendingTool.params
+            ? pendingTool.params
+            : pendingTool.rawParams
+        ) as Record<string, unknown>;
+        agent.pendingApproval = {
+          type: approvalTypeForToolName(pendingTool.name),
+          toolId: pendingTool.id,
+          toolName: pendingTool.name,
+          description: formatToolApprovalDescription(pendingTool.name, params),
+        };
+        agent.streamState = {
+          type: 'awaiting_user',
+          approvalType: agent.pendingApproval.type,
+        };
+        agent.idleStatus = null;
+      }
     });
   }
 
   ensureAgentForWorkspace(workspacePaths: string[]): string {
     const root = workspacePaths[0] ? path.resolve(workspacePaths[0]) : null;
-    if (!root) {
-      return this.createAgent({ workspacePaths: [] });
+    const existing = this.findReusableEmptyAgentForWorkspace(root);
+    if (existing) {
+      this.selectAgent(existing);
+      return existing;
     }
-    return this.createAgent({ workspacePaths: [root] });
+    return this.createAgent({ workspacePaths: root ? [root] : [] });
   }
 
   mountWorkspaceOnAgent(agentId: string, rootPath: string): void {
@@ -214,21 +461,29 @@ export class AgentManagerService {
     );
   }
 
-  createAgent(opts: { workspacePaths: string[]; chatMode?: ChatMode }): string {
+  createAgent(opts: {
+    workspacePaths: string[];
+    chatMode?: ChatMode;
+    thread?: import('@nexus/shared-types').ChatThread;
+    select?: boolean;
+  }): string {
     const chatMode = opts.chatMode ?? this.kartonService.state.settings.chatMode;
     const rootPath = opts.workspacePaths[0] ? path.resolve(opts.workspacePaths[0]) : null;
     const workspacePaths = rootPath ? [rootPath] : [];
-    const id = this.manager.createAgent({ workspaceRoots: workspacePaths });
+    const id = this.manager.createAgent({
+      workspaceRoots: workspacePaths,
+      thread: opts.thread,
+    });
     const loop = this.manager.getAgent(id);
     if (loop) {
-      loop.updateSettings(this.settingsForAgent(chatMode));
+      loop.updateSettings(this.settingsForAgent(chatMode, undefined, workspacePaths));
     }
 
     this.kartonService.setState((draft) => {
       draft.agents[id] = {
         id,
         displayName: null,
-        thread: {
+        thread: opts.thread ?? {
           id,
           displayName: null,
           messages: [],
@@ -244,12 +499,16 @@ export class AgentManagerService {
         modelSelection: draft.settings.chatModelSelection,
         delivery: null,
       };
-      draft.activeAgentId = id;
+      if (opts.select !== false) {
+        draft.activeAgentId = id;
+      }
     });
     return id;
   }
 
   deleteAgent(agentId: string): void {
+    this.threadPersistence?.deleteThread(agentId);
+    this.lazyMessageCounts.delete(agentId);
     this.manager.deleteAgent(agentId);
     this.kartonService.setState((draft) => {
       delete draft.agents[agentId];
@@ -260,6 +519,7 @@ export class AgentManagerService {
   }
 
   selectAgent(agentId: string): void {
+    this.ensureThreadLoaded(agentId);
     this.kartonService.setState((draft) => {
       if (draft.agents[agentId]) {
         draft.activeAgentId = agentId;
@@ -267,10 +527,55 @@ export class AgentManagerService {
     });
   }
 
+  /** Keep chat/rail focused on an agent in the given workspace (prefer running, then most recent). */
+  syncActiveAgentToWorkspace(rootPath: string): void {
+    const normalized = path.resolve(rootPath);
+    const { agents, activeAgentId } = this.kartonService.state;
+    const current = activeAgentId ? agents[activeAgentId] : null;
+    if (current && this.agentBelongsToWorkspace(current, normalized)) {
+      return;
+    }
+
+    const candidates = Object.values(agents)
+      .filter((entry) => this.agentBelongsToWorkspace(entry, normalized))
+      .sort((a, b) => {
+        const aRunning = this.isAgentRunning(a) ? 1 : 0;
+        const bRunning = this.isAgentRunning(b) ? 1 : 0;
+        if (aRunning !== bRunning) return bRunning - aRunning;
+        return (b.thread.updatedAt ?? 0) - (a.thread.updatedAt ?? 0);
+      });
+
+    const pick = candidates[0];
+    if (pick) {
+      this.selectAgent(pick.id);
+      return;
+    }
+
+    this.kartonService.setState((draft) => {
+      draft.activeAgentId = null;
+    });
+  }
+
+  private agentBelongsToWorkspace(entry: AgentInstanceState, rootPath: string): boolean {
+    const root = entry.mountedWorkspacePaths[0];
+    if (!root) return false;
+    return path.resolve(root) === path.resolve(rootPath);
+  }
+
+  private isAgentRunning(entry: AgentInstanceState): boolean {
+    if (entry.pendingApproval) return true;
+    if (entry.streamState.type !== 'idle') return true;
+    if (entry.idleStatus !== null) return true;
+    return false;
+  }
+
   setAgentMode(agentId: string, mode: ChatMode): void {
     const loop = this.manager.getAgent(agentId);
     if (loop) {
-      loop.updateSettings(this.settingsForAgent(mode));
+      const agent = this.kartonService.state.agents[agentId];
+      loop.updateSettings(
+        this.settingsForAgent(mode, undefined, agent?.mountedWorkspacePaths),
+      );
     }
     this.kartonService.setState((draft) => {
       const agent = draft.agents[agentId];
@@ -312,6 +617,7 @@ export class AgentManagerService {
     stagingSelections?: StagingSelection[],
     options?: SendMessageOptions,
   ): Promise<void> {
+    this.ensureThreadLoaded(agentId);
     const agent = this.manager.getAgent(agentId);
     if (!agent) throw new Error(`Agent ${agentId} not found`);
     const agentState = this.kartonService.state.agents[agentId];
@@ -325,8 +631,77 @@ export class AgentManagerService {
         this.setAgentWorkspace(agentId, mount.rootPath);
       }
     }
-    agent.updateSettings(this.settingsForAgent(agentState?.chatMode));
-    await agent.sendMessage(content, stagingSelections, options);
+    agent.updateSettings(
+      this.settingsForAgent(agentState?.chatMode, undefined, agentState?.mountedWorkspacePaths),
+    );
+
+    const workspaceRoot = this.kartonService.state.agents[agentId]?.mountedWorkspacePaths[0];
+    let sendOptions: SendMessageOptions = { ...options };
+
+    const enableCompaction =
+      this.settingsService.webSettings.enableConversationCompaction === true;
+    if (enableCompaction) {
+      const modelSelection =
+        agentState?.modelSelection ?? this.settingsService.webSettings.chatModelSelection;
+      if (modelSelection) {
+        const { contextWindow } = getModelCapabilities(
+          modelSelection.providerName,
+          modelSelection.modelName,
+          this.settingsService.agentSettings.overridesOfModel,
+        );
+        const didCompact = await this.manager.compactThreadIfNeeded(agentId, {
+          enabled: true,
+          contextWindow,
+          summarize: (prompt) => this.summarizeForCompaction(prompt, modelSelection),
+        });
+        if (didCompact) {
+          this.persistAgentThread(agentId, agent.currentThread);
+        }
+      }
+    }
+
+    const enableAutoContext = this.settingsService.webSettings.enableAutoContext !== false;
+    if (enableAutoContext && workspaceRoot && this.workspaceMemoryService && this.riafManagerService) {
+      const auto = await buildAutoContext({
+        workspacePath: workspaceRoot,
+        userMessage: content,
+        getMemory: (p) => this.workspaceMemoryService!.getMemory(p),
+        searchCodebase: (p, q, n) => this.riafManagerService!.service.searchCodebase(p, q, n),
+        getFileOutline: (ws, fp) => this.riafManagerService!.service.getFileOutline(ws, fp),
+        getRulesBlock: (p) => this.getRulesBlock?.(p) ?? '',
+      });
+      if (auto.injectedBlock) {
+        sendOptions = {
+          ...sendOptions,
+          autoContext: { injectedBlock: auto.injectedBlock, sources: auto.sources },
+        };
+      }
+    }
+
+    await agent.sendMessage(content, stagingSelections, sendOptions);
+  }
+
+  private summarizeForCompaction(
+    prompt: string,
+    modelSelection: ModelSelection,
+  ): Promise<string> {
+    const settings = this.settingsService.webSettings;
+    return new Promise((resolve) => {
+      let text = '';
+      this.llmGatewayService.gateway.sendChat(randomUUID(), {
+        messages: [{ role: 'user', content: prompt }],
+        separateSystemMessage: undefined,
+        chatMode: 'normal',
+        providerName: modelSelection.providerName,
+        modelName: modelSelection.modelName,
+        settingsOfProvider: settings.settingsOfProvider,
+        onText: ({ fullText }) => {
+          text = fullText;
+        },
+        onFinalMessage: () => resolve(text),
+        onError: () => resolve(''),
+      });
+    });
   }
 
   cancelAgent(agentId: string): void {
@@ -351,10 +726,12 @@ export class AgentManagerService {
 
   async rewindToCheckpoint(agentId: string, checkpointIdx: number): Promise<void> {
     await this.manager.rewindToCheckpoint(agentId, checkpointIdx);
+    this.flushAgentThread(agentId);
   }
 
   async editUserMessage(agentId: string, messageIdx: number, content: string): Promise<void> {
     await this.manager.editUserMessage(agentId, messageIdx, content);
+    this.flushAgentThread(agentId);
   }
 
   async ensurePreviewLive(
@@ -452,8 +829,8 @@ export class AgentManagerService {
     });
   }
 
-  clearDeliveryPendingDiffs(agentId: string): void {
-    this.manager.clearDeliveryPendingDiffs(agentId);
+  clearDeliveryPendingDiffs(agentId: string, filePath?: string): void {
+    this.manager.clearDeliveryPendingDiffs(agentId, filePath);
   }
 
   onSettingsUpdated(settings: NexusSettingsState): void {
@@ -461,7 +838,9 @@ export class AgentManagerService {
     for (const [agentId, agentState] of Object.entries(this.kartonService.state.agents)) {
       const loop = this.manager.getAgent(agentId);
       if (loop) {
-        loop.updateSettings(this.settingsForAgent(agentState.chatMode, settings));
+        loop.updateSettings(
+          this.settingsForAgent(agentState.chatMode, settings, agentState.mountedWorkspacePaths),
+        );
       }
     }
     this.kartonService.setState((draft) => {
@@ -474,18 +853,39 @@ export class AgentManagerService {
   private settingsForAgent(
     chatMode?: ChatMode,
     base: NexusSettingsState = this.settingsService.agentSettings,
+    workspacePaths?: string[],
   ): NexusSettingsState {
-    const mode = chatMode ?? base.globalSettings.chatMode;
-    if (mode === base.globalSettings.chatMode) {
+    const hasWorkspace = Boolean(workspacePaths?.[0]);
+    const effectiveMode: ChatMode = !hasWorkspace
+      ? 'normal'
+      : (chatMode ?? base.globalSettings.chatMode);
+    if (effectiveMode === base.globalSettings.chatMode) {
       return base;
     }
     return {
       ...base,
       globalSettings: {
         ...base.globalSettings,
-        chatMode: mode,
+        chatMode: effectiveMode,
       },
     };
+  }
+
+  async resumeAfterModeEscalation(agentId: string): Promise<void> {
+    this.ensureThreadLoaded(agentId);
+    const agentState = this.kartonService.state.agents[agentId];
+    const loop = this.manager.getAgent(agentId);
+    if (!loop || !agentState) throw new Error(`Agent ${agentId} not found`);
+    loop.updateSettings(
+      this.settingsForAgent('agent', undefined, agentState.mountedWorkspacePaths),
+    );
+    this.kartonService.setState((draft) => {
+      const agent = draft.agents[agentId];
+      if (agent) {
+        agent.chatMode = 'agent';
+      }
+    });
+    await this.manager.resumeAfterModeEscalation(agentId);
   }
 
   createContextAgent(workspacePath: string, role: ContextAgent['role']): string {

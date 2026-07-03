@@ -32,11 +32,17 @@ const env = {
   npm_config_python: '/usr/bin/python3',
 };
 
+const electronRebuildBin = join(desktopDir, 'node_modules', '.bin', 'electron-rebuild');
+if (!existsSync(electronRebuildBin)) {
+  console.error('[nexusdesk] electron-rebuild not found. Run: pnpm install');
+  process.exit(1);
+}
+
 console.log('[nexusdesk] Rebuilding native modules for Electron…');
 
 const result = spawnSync(
-  'pnpm',
-  ['exec', 'electron-rebuild', '-f', '-w', 'better-sqlite3,node-pty'],
+  electronRebuildBin,
+  ['-f', '-w', 'better-sqlite3,node-pty'],
   { cwd: desktopDir, env, stdio: 'inherit' },
 );
 

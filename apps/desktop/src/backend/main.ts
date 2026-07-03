@@ -17,6 +17,12 @@ import { WindowService } from './services/window-service.js';
 import { WorkspacePreviewService } from './services/workspace-preview-service.js';
 import { RecentWorkspacesStore } from './services/recent-workspaces-store.js';
 import { WorkspaceCoordinatorService } from './services/workspace-coordinator-service.js';
+import { McpClientService } from './services/mcp-client-service.js';
+import { McpConfigLoaderService, mapImportedMcpServers, parseMcpJsonContent } from './services/mcp-config-loader.js';
+import { normalizeBuiltinMcpServer, repairBuiltinMcpServers } from './services/mcp-config-normalize.js';
+import { resolveMcpPresetConfig } from './services/mcp-preset-resolver.js';
+import { ThreadPersistenceService } from './services/thread-persistence-service.js';
+import { McpAuditStore } from '@nexus/waif';
 
 export async function main(): Promise<void> {
   const kartonService = new KartonService();
@@ -25,6 +31,11 @@ export async function main(): Promise<void> {
     path.join(app.getPath('userData'), 'settings.json'),
     kartonService,
   );
+
+  const mcpRepair = repairBuiltinMcpServers(settingsService.webSettings.mcpServers);
+  if (mcpRepair.changed) {
+    await settingsService.update({ mcpServers: mcpRepair.servers });
+  }
 
   const llmGatewayService = new LLMGatewayService();
 
@@ -56,6 +67,32 @@ export async function main(): Promise<void> {
 
   const previewService = new WorkspacePreviewService({ kartonService });
 
+  const threadDbPath = path.join(app.getPath('userData'), 'nexusdesk-waif.db');
+  const mcpAuditStore = new McpAuditStore(threadDbPath);
+
+  const mcpClientService = new McpClientService({
+    kartonService,
+    getNetworkSettings: () => settingsService.webSettings.network,
+    auditStore: mcpAuditStore,
+  });
+
+  const syncMcpServers = async (): Promise<void> => {
+    const mountedRoots = kartonService.state.workspaceMounts.map((m) => m.rootPath);
+    const effective = mcpConfigLoader
+      .getEffectiveServers(settingsService.webSettings.mcpServers, mountedRoots)
+      .map(normalizeBuiltinMcpServer);
+    await mcpClientService.syncServers(effective);
+  };
+
+  const mcpConfigLoader = new McpConfigLoaderService({
+    onConfigsChanged: () => {
+      void syncMcpServers();
+    },
+  });
+  await mcpConfigLoader.start();
+
+  const threadPersistenceService = new ThreadPersistenceService(threadDbPath);
+
   const agentManagerService = new AgentManagerService({
     llmGatewayService,
     riafManagerService,
@@ -63,6 +100,9 @@ export async function main(): Promise<void> {
     settingsService,
     kartonService,
     previewService,
+    mcpClientService,
+    threadPersistence: threadPersistenceService,
+    workspaceMemoryService,
     onMessageSent: (agentId, workspacePath, query, filesAccessed) => {
       workspaceMemoryService.recordQueryEvent({
         workspacePath,
@@ -75,6 +115,17 @@ export async function main(): Promise<void> {
   });
   agentManagerService.onSettingsUpdated(settingsService.agentSettings);
 
+  void syncMcpServers();
+
+  const hydratedCount = agentManagerService.hydrateThreadsFromDisk();
+  if (hydratedCount > 0) {
+    console.log(`[NexusDesk] Restored ${hydratedCount} conversation(s) from disk`);
+  }
+  const dedupedCount = agentManagerService.dedupeEmptyAgents();
+  if (dedupedCount > 0) {
+    console.log(`[NexusDesk] Removed ${dedupedCount} duplicate empty agent(s)`);
+  }
+
   const fileSystemService = new FileSystemService({ kartonService });
   const recentWorkspacesStore = new RecentWorkspacesStore();
   const workspaceCoordinator = new WorkspaceCoordinatorService({
@@ -83,6 +134,10 @@ export async function main(): Promise<void> {
     agentManagerService,
     recentWorkspaces: recentWorkspacesStore,
   });
+
+  for (const mount of kartonService.state.workspaceMounts) {
+    await mcpConfigLoader.watchWorkspace(mount.rootPath);
+  }
 
   let windowService!: WindowService;
 
@@ -133,13 +188,23 @@ export async function main(): Promise<void> {
     agentManagerService.cancelAgent(agentId as string);
   });
 
+  kartonService.registerProcedureHandler('agent.resumeAfterModeEscalation', async (_cid, agentId) => {
+    await agentManagerService.resumeAfterModeEscalation(agentId as string);
+  });
+
   kartonService.registerProcedureHandler('agent.ensurePreviewLive', async (_cid, agentId) => {
     return agentManagerService.ensurePreviewLive(agentId as string);
   });
 
-  kartonService.registerProcedureHandler('agent.clearDeliveryPendingDiffs', async (_cid, agentId) => {
-    agentManagerService.clearDeliveryPendingDiffs(agentId as string);
-  });
+  kartonService.registerProcedureHandler(
+    'agent.clearDeliveryPendingDiffs',
+    async (_cid, agentId, filePath) => {
+      agentManagerService.clearDeliveryPendingDiffs(
+        agentId as string,
+        filePath as string | undefined,
+      );
+    },
+  );
 
   kartonService.registerProcedureHandler('agent.approveAction', async (_cid, agentId, toolId) => {
     agentManagerService.resolveApproval(agentId as string, toolId as string, 'approved');
@@ -304,6 +369,13 @@ export async function main(): Promise<void> {
   kartonService.registerProcedureHandler('settings.update', async (_cid, partial) => {
     await settingsService.update(partial as Partial<typeof settingsService.webSettings>);
     agentManagerService.onSettingsUpdated(settingsService.agentSettings);
+    if (
+      partial !== null &&
+      typeof partial === 'object' &&
+      ('mcpServers' in partial || 'network' in partial)
+    ) {
+      void syncMcpServers();
+    }
   });
 
   kartonService.registerProcedureHandler(
@@ -331,6 +403,52 @@ export async function main(): Promise<void> {
     },
   );
 
+  kartonService.registerProcedureHandler('settings.importMcpConfig', async () => {
+    const filePath = await windowService.openJsonFilePicker();
+    if (!filePath) return { imported: 0, skipped: 0 };
+    const content = await import('fs/promises').then((fs) => fs.readFile(filePath, 'utf-8'));
+    const parsed = parseMcpJsonContent(content, { configSource: 'global' });
+    const existingNames = new Set(
+      settingsService.webSettings.mcpServers.map((s) => s.name.toLowerCase()),
+    );
+    const toImport = mapImportedMcpServers(
+      parsed.filter((s) => !existingNames.has(s.name.toLowerCase())),
+    );
+    const skipped = parsed.length - toImport.length;
+    if (toImport.length > 0) {
+      await settingsService.update({
+        mcpServers: [...settingsService.webSettings.mcpServers, ...toImport],
+      });
+      void syncMcpServers();
+    }
+    return { imported: toImport.length, skipped };
+  });
+
+  kartonService.registerProcedureHandler(
+    'settings.resolveMcpPreset',
+    async (_cid, presetId, options) => {
+      const opts = (options ?? {}) as { filesystemRoots?: string[] };
+      return resolveMcpPresetConfig(presetId as string, {
+        offlineResolution: settingsService.webSettings.network.mcpOfflineResolution,
+        userDataPath: app.getPath('userData'),
+        filesystemRoots: opts.filesystemRoots,
+      });
+    },
+  );
+
+  // MCP procedures
+  kartonService.registerProcedureHandler('mcp.testServer', async (_cid, cfg) => {
+    return mcpClientService.testServer(cfg as Parameters<typeof mcpClientService.testServer>[0]);
+  });
+
+  kartonService.registerProcedureHandler('mcp.getServerLogs', async (_cid, serverId) => {
+    return mcpClientService.getServerLogs(serverId as string);
+  });
+
+  kartonService.registerProcedureHandler('mcp.listTools', async (_cid, serverId) => {
+    return mcpClientService.listToolsForServer(serverId as string);
+  });
+
   // Workspace procedures
   kartonService.registerProcedureHandler('workspace.openPicker', async () => {
     const picked = await windowService.openFolderPicker();
@@ -338,6 +456,8 @@ export async function main(): Promise<void> {
       const agentId = agentManagerService.ensureAgentForWorkspace([picked]);
       await fileSystemService.mountWorkspace(picked, agentId);
       await recentWorkspacesStore.add(picked);
+      await mcpConfigLoader.watchWorkspace(picked);
+      void syncMcpServers();
     }
     return picked;
   });
@@ -349,18 +469,32 @@ export async function main(): Promise<void> {
   kartonService.registerProcedureHandler(
     'workspace.connect',
     async (_cid, opts) => {
-      return workspaceCoordinator.connect(
+      const result = await workspaceCoordinator.connect(
         opts as { rootPath: string; createAgent?: boolean },
       );
+      const mount = kartonService.state.workspaceMounts.find((m) => m.key === result.mountKey);
+      if (mount) {
+        await mcpConfigLoader.watchWorkspace(mount.rootPath);
+        void syncMcpServers();
+      }
+      return result;
     },
   );
 
   kartonService.registerProcedureHandler(
     'workspace.connectFromPicker',
     async (_cid, opts) => {
-      return workspaceCoordinator.connectFromPicker(
+      const result = await workspaceCoordinator.connectFromPicker(
         opts as { createAgent?: boolean } | undefined,
       );
+      if (result.mountKey) {
+        const mount = kartonService.state.workspaceMounts.find((m) => m.key === result.mountKey);
+        if (mount) {
+          await mcpConfigLoader.watchWorkspace(mount.rootPath);
+          void syncMcpServers();
+        }
+      }
+      return result;
     },
   );
 
@@ -369,7 +503,12 @@ export async function main(): Promise<void> {
   });
 
   kartonService.registerProcedureHandler('workspace.disconnect', async (_cid, mountKey) => {
+    const mount = kartonService.state.workspaceMounts.find((m) => m.key === mountKey);
     workspaceCoordinator.disconnect(mountKey as string);
+    if (mount) {
+      mcpConfigLoader.unwatchWorkspace(mount.rootPath);
+      void syncMcpServers();
+    }
   });
 
   kartonService.registerProcedureHandler(
@@ -575,6 +714,9 @@ export async function main(): Promise<void> {
 
   app.on('will-quit', async (event) => {
     event.preventDefault();
+    await mcpClientService.stopAll(3000);
+    await mcpConfigLoader.stop();
+    threadPersistenceService.close();
     workspaceMemoryService.teardown();
     rulesEngineService.close();
     await Promise.all([terminalService.teardown(), riafManagerService.teardown()]);

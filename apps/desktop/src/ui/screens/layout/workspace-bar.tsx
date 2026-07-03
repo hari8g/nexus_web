@@ -1,17 +1,12 @@
 import { ChevronDown, Folder, FolderPlus, Plus, Unplug } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { useKartonConnected, useKartonProcedure, useKartonState } from '../../hooks/use-karton';
-import {
-  agentBelongsToWorkspace,
-  resolveActiveMount,
-  workspaceLabel,
-} from '../../lib/workspace-utils';
+import { resolveActiveMount, workspaceLabel } from '../../lib/workspace-utils';
 
 export function WorkspaceBar() {
   const connected = useKartonConnected();
   const workspaceMounts = useKartonState((s) => s.workspaceMounts);
   const activeWorkspaceKey = useKartonState((s) => s.activeWorkspaceKey);
-  const agents = useKartonState((s) => s.agents);
   const { workspace, agent } = useKartonProcedure();
   const [menuOpen, setMenuOpen] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -33,14 +28,8 @@ export function WorkspaceBar() {
     if (menuOpen) void loadRecent();
   }, [menuOpen, loadRecent]);
 
-  const selectWorkspace = async (mountKey: string, rootPath: string) => {
+  const selectWorkspace = async (mountKey: string) => {
     await workspace.selectActive(mountKey);
-    const match = Object.values(agents)
-      .filter((entry) => agentBelongsToWorkspace(entry, rootPath))
-      .sort((a, b) => (b.thread.updatedAt ?? 0) - (a.thread.updatedAt ?? 0))[0];
-    if (match) {
-      await agent.select(match.id);
-    }
     setMenuOpen(false);
   };
 
@@ -61,7 +50,7 @@ export function WorkspaceBar() {
     try {
       const existing = workspaceMounts.find((m) => m.rootPath === rootPath);
       if (existing) {
-        await selectWorkspace(existing.key, existing.rootPath);
+        await selectWorkspace(existing.key);
         return;
       }
       const { mountKey } = await workspace.connect({ rootPath, createAgent: false });
@@ -134,7 +123,7 @@ export function WorkspaceBar() {
                     >
                       <button
                         type="button"
-                        onClick={() => void selectWorkspace(mount.key, mount.rootPath)}
+                        onClick={() => void selectWorkspace(mount.key)}
                         className="flex min-w-0 flex-1 flex-col gap-0.5 px-3 py-2 text-left"
                       >
                         <span className="text-xs font-medium text-fg-primary">{mount.displayName}</span>

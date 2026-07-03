@@ -1,18 +1,19 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { CommandPalette, useCommandPaletteShortcut } from '../../components/command-palette';
+import { ResizeHandle } from '../../components/layout/resize-handle';
+import { useKartonProcedure, useKartonState } from '../../hooks/use-karton';
+import { LayoutProvider } from '../../lib/layout-context';
+import { NexusDeskChatPanel } from '../chat/nexusdesk-chat-panel';
+import { FileTreePanel } from '../file-tree/file-tree-panel';
+import { PreviewLayoutBridge } from '../layout/preview-layout-bridge';
+import { WorkspacePreviewBootstrapBridge } from '../layout/workspace-preview-bootstrap-bridge';
+import { WorkspaceSessionBridge } from '../layout/workspace-session-bridge';
+import { EditorProvider } from '../main-content/editor-context';
+import { MeetingPanel } from '../meeting/meeting-panel';
 import { SettingsScreen } from '../settings/settings-screen';
 import { RulesEditor } from '../settings/rules-editor';
-import { MeetingPanel } from '../meeting/meeting-panel';
-import { FileTreePanel } from '../file-tree/file-tree-panel';
-import { WorkspacePanel } from '../workspace/workspace-panel';
 import { TitleBar } from '../title-bar/title-bar';
-import { NexusDeskChatPanel } from '../chat/nexusdesk-chat-panel';
-import { useKartonProcedure, useKartonState } from '../../hooks/use-karton';
-import { PreviewLayoutBridge } from '../layout/preview-layout-bridge';
-import { WorkspaceSessionBridge } from '../layout/workspace-session-bridge';
-import { WorkspacePreviewBootstrapBridge } from '../layout/workspace-preview-bootstrap-bridge';
-import { EditorProvider } from '../main-content/editor-context';
-import { LayoutProvider } from '../../lib/layout-context';
-import { ResizeHandle } from '../../components/layout/resize-handle';
+import { WorkspacePanel } from '../workspace/workspace-panel';
 
 const WORKSPACE_MIN = 64;
 const WORKSPACE_MAX = 280;
@@ -20,6 +21,14 @@ const WORKSPACE_DEFAULT = 224;
 const FILE_TREE_MIN = 180;
 const FILE_TREE_MAX = 420;
 const FILE_TREE_DEFAULT = 240;
+
+function CommandPaletteLayer() {
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const togglePalette = useCallback(() => setPaletteOpen((open) => !open), []);
+  useCommandPaletteShortcut(togglePalette);
+
+  return <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />;
+}
 
 export function NexusDeskShell() {
   const activePanel = useKartonState((s) => s.ui.activePanel);
@@ -142,6 +151,7 @@ export function NexusDeskShell() {
             <RulesEditor onClose={() => void ui.setRulesEditorOpen(false)} />
           )}
         </div>
+        <CommandPaletteLayer />
       </LayoutProvider>
     </EditorProvider>
   );

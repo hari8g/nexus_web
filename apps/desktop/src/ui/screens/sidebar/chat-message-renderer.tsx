@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useMemo } from 'react';
 import type { ChatMessage, StagingSelection } from '@nexus/shared-types';
 import { Bot, Pencil } from 'lucide-react';
 import { StreamingMarkdown } from './streaming-markdown';
@@ -6,6 +6,8 @@ import { ToolMessageCard } from './tool-message-card';
 import { PlanView } from './plan-view';
 import { CheckpointCard } from './checkpoint-card';
 import { AgentTurnSummaryCard } from './agent-turn-summary-card';
+import { ModeEscalationCard } from './mode-escalation-card';
+import type { PendingApproval } from '@nexus/shared-types';
 import { useKartonProcedure, useKartonState } from '../../hooks/use-karton';
 import { Button } from '../../components/ui/button';
 
@@ -15,12 +17,14 @@ export function ChatMessageRenderer({
   messageIdx,
   isStreamingMessage = false,
   allMessages,
+  pendingApproval,
 }: {
   message: ChatMessage;
   agentId: string;
   messageIdx: number;
   isStreamingMessage?: boolean;
   allMessages?: ChatMessage[];
+  pendingApproval?: PendingApproval | null;
 }) {
   switch (message.role) {
     case 'user':
@@ -30,6 +34,15 @@ export function ChatMessageRenderer({
     case 'assistant':
       return (
         <>
+          {message.compacted && (
+            <div className="my-2 flex items-center gap-2 px-3">
+              <div className="h-px flex-1 bg-border-subtle" />
+              <span className="text-[10px] uppercase tracking-wide text-fg-tertiary">
+                Earlier messages compacted
+              </span>
+              <div className="h-px flex-1 bg-border-subtle" />
+            </div>
+          )}
           <AssistantMessageCard message={message} isStreaming={isStreamingMessage} />
           {!isStreamingMessage && allMessages && (
             <AgentTurnSummaryCard messages={allMessages} endIdx={messageIdx} />
@@ -43,12 +56,15 @@ export function ChatMessageRenderer({
           agentId={agentId}
           allMessages={allMessages}
           messageIdx={messageIdx}
+          pendingApproval={pendingApproval}
         />
       );
     case 'plan':
       return <PlanView message={message} />;
     case 'checkpoint':
       return <CheckpointCard message={message} messageIdx={messageIdx} agentId={agentId} />;
+    case 'mode_escalation_request':
+      return <ModeEscalationCard agentId={agentId} toolName={message.toolName} />;
     case 'interrupted_streaming_tool':
       return <div className="py-1 text-xs text-fg-tertiary">— interrupted —</div>;
     default:
@@ -173,12 +189,41 @@ function AssistantMessageCard({
   message: Extract<ChatMessage, { role: 'assistant' }>;
   isStreaming?: boolean;
 }) {
+  const contextLabel = useMemo(() => {
+    const sources = message.contextSources;
+    if (!sources?.length) return null;
+    const fileCount = sources.filter((s) => s.type !== 'rule').length;
+    const ruleCount = sources.filter((s) => s.type === 'rule').length;
+    const parts: string[] = [];
+    if (fileCount > 0) parts.push(`${fileCount} file${fileCount === 1 ? '' : 's'}`);
+    if (ruleCount > 0) parts.push(`${ruleCount} rule${ruleCount === 1 ? '' : 's'}`);
+    return parts.length > 0 ? parts.join(', ') : null;
+  }, [message.contextSources]);
+
   return (
     <div className="flex gap-3 py-1.5">
       <div className="mt-0.5 flex h-7 w-7 flex-none items-center justify-center rounded-xl bg-bg-elevated ring-1 ring-border-subtle">
         <Bot size={13} className="text-nexus-blue" strokeWidth={1.75} />
       </div>
       <div className="nexus-message-assistant min-w-0 flex-1">
+        {contextLabel && message.contextSources && (
+          <details className="mb-2 overflow-hidden rounded-lg border border-border-subtle bg-bg-surface/60">
+            <summary className="cursor-pointer px-3 py-1.5 text-[11px] text-fg-tertiary hover:text-fg-secondary">
+              Context: {contextLabel}
+            </summary>
+            <ul className="space-y-1 border-t border-border-subtle px-3 py-2 text-[11px] text-fg-secondary">
+              {message.contextSources.map((source, i) => (
+                <li key={`${source.type}-${i}`} className="truncate font-mono">
+                  {source.type === 'rule'
+                    ? `rule: ${source.title}`
+                    : source.type === 'search'
+                      ? `${source.path}:${source.startLine}-${source.endLine}`
+                      : source.path}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
         {message.reasoning && <ReasoningBlock reasoning={message.reasoning} />}
         <StreamingMarkdown content={message.displayContent} isStreaming={isStreaming} />
       </div>
